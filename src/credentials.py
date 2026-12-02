@@ -39,9 +39,32 @@ from google.oauth2 import service_account
 
 _SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 
+GOOGLE_ENV_DEFAULTS = {
+    "GEMINI_API_KEY": "",
+    "GOOGLE_API_KEY": "",
+    "GOOGLE_SERVICE_ACCOUNT_JSON": "",
+    "GOOGLE_APPLICATION_CREDENTIALS": "",
+    "GOOGLE_CLOUD_PROJECT": "",
+    "GOOGLE_CLOUD_LOCATION": "",
+    "GOOGLE_GENAI_USE_VERTEXAI": "false",
+    "GOOGLE_GENAI_USE_ENTERPRISE": "false",
+}
+
+
+def isolated_google_env(env: dict[str, str]) -> dict[str, str]:
+    """Use only the selected credentials and align both SDK backend switches."""
+    result = GOOGLE_ENV_DEFAULTS | env
+    result["GOOGLE_GENAI_USE_ENTERPRISE"] = result["GOOGLE_GENAI_USE_VERTEXAI"]
+    return result
+
+
 _creds: Any | None = None
 _project: str | None = None
 _lock = threading.Lock()
+
+
+class CredentialConfigurationError(ValueError):
+    """Operator-facing configuration error whose message contains no secrets."""
 
 
 def inline_service_account_json() -> tuple[str, str] | None:
@@ -74,7 +97,8 @@ def normalize_environment() -> None:
     gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
     if not gac.strip().startswith("{"):
         return
-    os.environ.setdefault("GOOGLE_SERVICE_ACCOUNT_JSON", gac)
+    if not os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
+        os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"] = gac
     del os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
 
 
@@ -93,15 +117,123 @@ def parse_service_account_json() -> dict[str, Any] | None:
     try:
         data = json.loads(sa_json)
     except json.JSONDecodeError as e:
-        raise ValueError(
+        raise CredentialConfigurationError(
             f"{source} is set but is not valid JSON: {e}. "
             "Refusing to fall back to ambient application-default "
             "credentials — that would run the server as a different "
             "identity than configured. Fix the JSON or unset the variable."
         ) from e
     if not isinstance(data, dict):
-        raise ValueError(f"{source} must be a JSON object, got {type(data).__name__}.")
+        raise CredentialConfigurationError(
+            f"{source} must be a JSON object, got {type(data).__name__}."
+        )
     return data
+
+
+def service_account_credentials_from_info(
+    info: dict[str, Any], *, source: str = "GOOGLE_SERVICE_ACCOUNT_JSON"
+) -> Any:
+    """Check a key's fields and PEM locally, without authenticating or caching."""
+    required = ("client_email", "token_uri", "private_key")
+    missing = [key for key in required if not info.get(key)]
+    invalid = [
+        key for key in required if key not in missing and not isinstance(info[key], str)
+    ]
+    advice = f"Fix {source}, or choose a valid credential file / Application Default Credentials."
+    if missing or invalid:
+        reason = (
+            f"Missing required fields: {', '.join(missing)}."
+            if missing
+            else f"Fields must be strings: {', '.join(invalid)}."
+        )
+        raise CredentialConfigurationError(
+            f"The JSON is not a usable service-account key. {reason} {advice}"
+        )
+    if info.get("project_id") is not None and not isinstance(info["project_id"], str):
+        raise CredentialConfigurationError(
+            f"The service-account project_id must be a string. {advice}"
+        )
+    try:
+        return service_account.Credentials.from_service_account_info(
+            info, scopes=list(_SCOPES)
+        )
+    except (ValueError, KeyError, TypeError) as e:
+        raise CredentialConfigurationError(
+            f"The JSON is not a usable service-account key. Verify private_key contains a valid PEM signing key. {advice}"
+        ) from e
+
+
+def load_credential_file(
+    path: str, *, source: str = "GOOGLE_APPLICATION_CREDENTIALS"
+) -> tuple[Any, Any]:
+    """Load a credential file offline, through the loader the server's ADC uses.
+
+    Returns the file's ``type`` and the project resolved by google-auth.
+    google-auth builds these credentials without network
+    access and refreshes them on first use, so this never authenticates. The
+    exception is ``external_account``: google-auth looks up a federated
+    identity's project while loading, which exchanges a token with Google, so
+    that type is returned unloaded for the live check. google-auth's
+    exceptions are not echoed: some quote file content.
+    """
+    import warnings
+
+    import google.auth
+
+    advice = f"Fix {source}, or choose another credential file or Application Default Credentials."
+    try:
+        with open(path, encoding="utf-8") as handle:
+            info = json.load(handle)
+    except OSError:
+        raise CredentialConfigurationError(
+            f"The credential file could not be read: {path}. {advice}"
+        ) from None
+    except ValueError:
+        raise CredentialConfigurationError(
+            f"The credential file is not valid UTF-8 JSON: {path}. {advice}"
+        ) from None
+    if not isinstance(info, dict):
+        raise CredentialConfigurationError(
+            f"The credential file must contain a JSON object: {path}. {advice}"
+        )
+    if info.get("type") == "external_account":
+        return info["type"], None
+    if info.get("type") == "authorized_user":
+        # google-auth loads these with any field values; an empty or non-string
+        # refresh field only fails later, when the server first refreshes.
+        required = ("client_id", "client_secret", "refresh_token")
+        invalid = [
+            key
+            for key in required
+            if not isinstance(info.get(key), str) or not info[key].strip()
+        ]
+        if invalid:
+            raise CredentialConfigurationError(
+                "Authorized-user credential fields must be nonempty strings: "
+                f"{', '.join(invalid)}. {advice} For local ADC, run gcloud auth application-default login."
+            )
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _, project = google.auth.load_credentials_from_dict(
+                info, scopes=list(_SCOPES)
+            )
+    except Exception as e:  # google-auth raises several unrelated types here.
+        raise CredentialConfigurationError(
+            f"google-auth could not load the credential file ({type(e).__name__}): {path}. {advice}"
+        ) from e
+    return info["type"], project
+
+
+def _load_service_account_credentials() -> tuple[Any, str | None] | None:
+    info = parse_service_account_json()
+    if info is None:
+        return None
+    normalize_environment()
+    creds = service_account_credentials_from_info(info)
+    return creds, os.environ.get("GOOGLE_CLOUD_PROJECT") or info.get(
+        "project_id"
+    ) or None
 
 
 def service_account_credentials() -> tuple[Any, str | None] | None:
@@ -114,25 +246,16 @@ def service_account_credentials() -> tuple[Any, str | None] | None:
     with _lock:
         if _creds is not None:
             return _creds, _project
-        info = parse_service_account_json()
-        if info is None:
+        found = _load_service_account_credentials()
+        if found is None:
             return None
-        normalize_environment()
-        try:
-            creds = service_account.Credentials.from_service_account_info(
-                info, scopes=list(_SCOPES)
-            )
-        except (ValueError, KeyError) as e:
-            raise ValueError(
-                "The inline service-account JSON parsed but is not a usable "
-                f"service-account key: {e}."
-            ) from e
-        _creds = creds
-        _project = os.environ.get("GOOGLE_CLOUD_PROJECT") or info.get("project_id") or None
-        return creds, _project
+        _creds, _project = found
+        return found
 
 
-def vertex_client_kwargs(**extra: Any) -> dict[str, Any]:
+def vertex_client_kwargs(
+    *, cache_credentials: bool = True, **extra: Any
+) -> dict[str, Any]:
     """Keyword arguments for a Vertex ``genai.Client`` on this deployment.
 
     With inline credentials the project is always passed explicitly: google-genai
@@ -142,11 +265,15 @@ def vertex_client_kwargs(**extra: Any) -> dict[str, Any]:
     missing.
     """
     kwargs: dict[str, Any] = {"vertexai": True, **extra}
-    found = service_account_credentials()
+    found = (
+        service_account_credentials()
+        if cache_credentials
+        else _load_service_account_credentials()
+    )
     if found is not None:
         creds, project = found
         if not project:
-            raise ValueError(
+            raise CredentialConfigurationError(
                 "The inline service-account JSON has no project_id and "
                 "GOOGLE_CLOUD_PROJECT is unset, so the Vertex project is unknown. "
                 "Set GOOGLE_CLOUD_PROJECT."

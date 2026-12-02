@@ -27,6 +27,21 @@ from src.__main__ import (
 )
 
 
+def test_service_account_error_names_missing_fields_without_key_values(monkeypatch):
+    from src.credentials import CredentialConfigurationError, vertex_client_kwargs
+
+    monkeypatch.setenv(
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        '{"type":"service_account","token_uri":"https://example.invalid/token","private_key":"private-test-value"}',
+    )
+    with pytest.raises(CredentialConfigurationError) as exc:
+        vertex_client_kwargs(cache_credentials=False)
+    message = str(exc.value)
+    assert "client_email" in message and "GOOGLE_SERVICE_ACCOUNT_JSON" in message
+    assert "private-test-value" not in message
+    assert "--sa-path" not in message and "--adc" not in message
+
+
 def test_a_loopback_bind_keeps_the_localhost_rebinding_allowlist() -> None:
     """A local run must keep DNS-rebinding protection: a browser page must not
     be able to drive a localhost-bound server."""
@@ -104,6 +119,7 @@ def test_inline_credentials_survive_a_lifespan_cleanup_cycle(
     import tempfile
 
     monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_SERVICE_ACCOUNT_JSON", raising=False)
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", service_account_json)
 
@@ -129,6 +145,26 @@ def test_inline_credentials_survive_a_lifespan_cleanup_cycle(
     assert main_mod._service_account_credentials()[0] is creds  # type: ignore[index]
 
 
+def test_empty_inline_alias_does_not_discard_legacy_inline_credentials(
+    monkeypatch, service_account_json
+):
+    from src import credentials
+
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", service_account_json)
+    setup_vertex_credentials()
+    assert os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"] == service_account_json
+    assert "GOOGLE_APPLICATION_CREDENTIALS" not in os.environ
+    selected = credentials.vertex_client_kwargs(cache_credentials=False)
+    assert selected["project"] == "proj-x"
+    assert (
+        selected["credentials"].service_account_email
+        == "svc@proj-x.iam.gserviceaccount.com"
+    )
+
+
 @pytest.mark.asyncio
 async def test_one_session_disconnecting_does_not_break_another(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, service_account_json: str
@@ -150,6 +186,7 @@ async def test_one_session_disconnecting_does_not_break_another(
 
     monkeypatch.setenv("DATA_FOLDER", str(tmp_path))
     monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.delenv("OMNI_BACKEND", raising=False)
     monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", service_account_json)
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
 
@@ -224,7 +261,9 @@ def test_the_image_models_vertex_client_gets_the_same_credentials(
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
 
     built: list[dict[str, object]] = []
-    monkeypatch.setattr(image.genai, "Client", lambda **kw: built.append(kw) or object())
+    monkeypatch.setattr(
+        image.genai, "Client", lambda **kw: built.append(kw) or object()
+    )
     monkeypatch.setattr(image, "_vertex_global_client", None)
 
     image._get_vertex_global_client()
