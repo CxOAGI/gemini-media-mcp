@@ -1682,6 +1682,9 @@ class UnderstandingModelPricing:
     source_note: str | None = None
     # ISO date this record was verified, when that was after PRICING_AS_OF.
     as_of: str | None = None
+    # Added to source_note only while an introductory step (any but the
+    # last) is in force, so a caveat about launch pricing ends with it.
+    intro_note: str | None = None
 
     def rates_on(self, day: datetime.date) -> UnderstandingRateStep:
         """The step in force on ``day``."""
@@ -1691,13 +1694,21 @@ class UnderstandingModelPricing:
                 current = step
         return current
 
+    def note_on(self, day: datetime.date) -> str | None:
+        """The source note for a cost priced on ``day``."""
+        if self.intro_note and self.rates_on(day) is not self.steps[-1]:
+            return " ".join(filter(None, (self.source_note, self.intro_note)))
+        return self.source_note
+
 
 _UNDERSTANDING_SOURCE_NOTE = (
     "Read from the Gemini Developer API pricing page. The Vertex AI page lists "
     "the same rates for the global endpoint, which is the one the director "
-    "calls (other Vertex locations cost 10% more). On Vertex the introductory "
-    "rate is paid as 50% credits back on net spend, so an invoice may show the "
-    "standard rate and a credit."
+    "calls (other Vertex locations cost 10% more)."
+)
+_UNDERSTANDING_INTRO_NOTE = (
+    "On Vertex the introductory rate is paid as 50% credits back on net spend, "
+    "so an invoice may show the standard rate and a credit."
 )
 
 # gemini-4-carbon's rates, read on the Gemini Developer API pricing page the
@@ -1713,6 +1724,7 @@ _UNDERSTANDING_PRICING: dict[str, UnderstandingModelPricing] = {
         source=_SRC_GEMINI_API,
         source_note=_UNDERSTANDING_SOURCE_NOTE,
         as_of=_CARBON_PRICING_AS_OF,
+        intro_note=_UNDERSTANDING_INTRO_NOTE,
     ),
     "gemini-3.8-flash": UnderstandingModelPricing(
         steps=(
@@ -1721,6 +1733,7 @@ _UNDERSTANDING_PRICING: dict[str, UnderstandingModelPricing] = {
         ),
         source=_SRC_GEMINI_API,
         source_note=_UNDERSTANDING_SOURCE_NOTE,
+        intro_note=_UNDERSTANDING_INTRO_NOTE,
     ),
 }
 
@@ -1750,7 +1763,8 @@ def estimate_understanding_cost(
     pricing = _UNDERSTANDING_PRICING.get(model)
     if pricing is None or calls < 0:
         return None
-    rates = pricing.rates_on(_today())
+    day = _today()
+    rates = pricing.rates_on(day)
     input_usd = calls * input_tokens * rates.input_usd_per_mtok / _TOKENS_PER_MILLION
     output_usd = calls * output_tokens * rates.output_usd_per_mtok / _TOKENS_PER_MILLION
     return CostEstimate(
@@ -1766,7 +1780,7 @@ def estimate_understanding_cost(
             "output_usd": output_usd,
         },
         source=pricing.source,
-        source_note=pricing.source_note,
+        source_note=pricing.note_on(day),
         as_of=pricing.as_of,
     )
 
@@ -1786,7 +1800,8 @@ def actual_understanding_cost(
     pricing = _UNDERSTANDING_PRICING.get(model)
     if pricing is None or usage is None:
         return None
-    rates = pricing.rates_on(_today())
+    day = _today()
+    rates = pricing.rates_on(day)
     prompt = int(usage.get("prompt_tokens", 0))
     cached = min(int(usage.get("cached_tokens", 0)), prompt)
     output = int(usage.get("output_tokens", 0))
@@ -1811,6 +1826,6 @@ def actual_understanding_cost(
             "output_usd": output_usd,
         },
         source=pricing.source,
-        source_note=pricing.source_note,
+        source_note=pricing.note_on(day),
         as_of=pricing.as_of,
     )

@@ -1330,6 +1330,39 @@ def test_unknown_understanding_models_and_missing_usage_are_unpriced() -> None:
     assert pricing.estimate_understanding_cost("gemini-4-argon", 1, 1) is None
 
 
+@pytest.mark.parametrize(
+    ("model", "last_intro_day", "first_standard_day"),
+    [
+        ("gemini-4-carbon", "2026-11-30", "2026-12-01"),
+        ("gemini-3.8-flash", "2026-12-31", "2027-01-01"),
+    ],
+)
+def test_the_vertex_credit_caveat_ends_with_the_introductory_rate(
+    model: str,
+    last_intro_day: str,
+    first_standard_day: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 50% credit is how Vertex pays the introductory rate; a cost at the
+    standard rate that still mentioned it would misdescribe the invoice."""
+    import datetime
+
+    import src.pricing as pricing
+
+    usage = {"prompt_tokens": 1_000, "output_tokens": 200}
+    for day, mentioned in ((last_intro_day, True), (first_standard_day, False)):
+        monkeypatch.setattr(
+            pricing, "_today", lambda d=day: datetime.date.fromisoformat(d)
+        )
+        for cost in (
+            pricing.estimate_understanding_cost(model, 1_000, 200),
+            pricing.actual_understanding_cost(model, usage),
+        ):
+            assert cost is not None and cost.source_note is not None
+            assert ("50% credits" in cost.source_note) is mentioned, (day, cost)
+            assert "global endpoint" in cost.source_note
+
+
 def test_carbon_costs_report_the_day_its_rates_were_read() -> None:
     """Carbon replaced Argon after the last full re-read, so its costs carry
     their own date; 3.8 Flash was read on PRICING_AS_OF and reports that."""
