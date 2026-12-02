@@ -63,12 +63,19 @@ MediaKind = Literal["image", "video"]
 CheckState = Literal["pass", "fail", "unsure", "not_applicable"]
 Verdict = Literal["passed", "failed", "unsure"]
 
-# The understanding models the director may use. Argon first: it leads long-
-# video understanding. 3.8 Flash is about a third of the price and takes the
-# same request shape.
-ARGON_MODEL = "gemini-4-argon"
-DIRECTOR_MODELS: tuple[str, ...] = (ARGON_MODEL, "gemini-3.8-flash")
+# The understanding models the director may use. Carbon first: Google's
+# frontier Gemini 4 reasoning model, at Argon's prices and on Argon's request
+# shape. 3.8 Flash is about a third of the price and takes the same shape.
+CARBON_MODEL = "gemini-4-carbon"
+DIRECTOR_MODELS: tuple[str, ...] = (CARBON_MODEL, "gemini-3.8-flash")
 DIRECTOR_MODEL_ENV = "DIRECTOR_MODEL"
+
+# Google deprecated gemini-4-argon and sends its requests to gemini-4-carbon
+# from ARGON_REDIRECT_DATE. This server moved first: DIRECTOR_MODEL naming
+# Argon runs on Carbon now, with a warning, rather than being refused, so a
+# deployment that pinned the old default keeps working.
+ARGON_REDIRECT_DATE = "2026-12-15"
+_RETIRED_DIRECTOR_MODELS: dict[str, str] = {"gemini-4-argon": CARBON_MODEL}
 
 MAX_DIRECTOR_NOTES_CHARS = 4_000
 MAX_CHECKS = 10
@@ -76,8 +83,8 @@ MAX_RETAKES = 2
 DEFAULT_MAX_RETAKES = 1
 
 # Derive is a short structured rewrite; review needs to look carefully, and
-# MEDIUM is Google's recommended level for video understanding on Argon.
-# Argon refuses MINIMAL and thinking_budget outright (HTTP 400).
+# MEDIUM is Carbon's default level. Carbon refuses MINIMAL and thinking_budget
+# outright (HTTP 400).
 DERIVE_THINKING_LEVEL = "LOW"
 REVIEW_THINKING_LEVEL = "MEDIUM"
 
@@ -224,15 +231,39 @@ def review_max_output_tokens(media_kind: MediaKind) -> int:
     )
 
 
+def _requested_director_model() -> str:
+    return os.environ.get(DIRECTOR_MODEL_ENV, "").strip() or CARBON_MODEL
+
+
 def director_model() -> str:
-    """The understanding model the director uses, from ``DIRECTOR_MODEL``."""
-    model = os.environ.get(DIRECTOR_MODEL_ENV, "").strip() or ARGON_MODEL
+    """The understanding model the director uses, from ``DIRECTOR_MODEL``.
+
+    A retired model runs on its replacement; director_model_reroute_warning
+    says so.
+    """
+    requested = _requested_director_model()
+    model = _RETIRED_DIRECTOR_MODELS.get(requested, requested)
     if model not in DIRECTOR_MODELS:
         raise ValueError(
             f"{DIRECTOR_MODEL_ENV}={model} is not a director model. "
             f"Supported values are {', '.join(DIRECTOR_MODELS)}."
         )
     return model
+
+
+def director_model_reroute_warning() -> str | None:
+    """The warning a director quote or run carries when DIRECTOR_MODEL names
+    a retired model, or None."""
+    requested = _requested_director_model()
+    replacement = _RETIRED_DIRECTOR_MODELS.get(requested)
+    if replacement is None:
+        return None
+    return (
+        f"{DIRECTOR_MODEL_ENV}={requested} is retired on this server; the "
+        f"director runs on {replacement}, at the same rates (Google applies "
+        f"the same redirect to that ID from {ARGON_REDIRECT_DATE}). Set "
+        f"{DIRECTOR_MODEL_ENV}={replacement} or unset it to drop this warning."
+    )
 
 
 def validate_director_request(notes: str, max_retakes: int) -> str:
@@ -1503,7 +1534,7 @@ async def call_model(
     while ``timeout_s``, the budget for the whole call, still has room. Each
     request is exactly one: ``automatic_continuation`` is off (the SDK re-sends
     and re-bills a CONTINUATION response by default), and no sampling parameter
-    is sent, since Argon ignores them and rejects some.
+    is sent, since Carbon ignores them and fixes the candidate count at one.
     """
     started = time.monotonic()
     budget = timeout_s

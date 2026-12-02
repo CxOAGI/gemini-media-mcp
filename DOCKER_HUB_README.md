@@ -1,6 +1,6 @@
 # Gemini Media MCP Server
 
-Plan, generate, compose, and edit images and video with Gemini image models, Veo 3.1, and Gemini Omni, with a cost estimate before every call and an optional Gemini 4 Argon director that checks each take against your notes.
+Plan, generate, compose, and edit images and video with Gemini image models, Veo 3.1, and Gemini Omni, with a cost estimate before every call and an optional Gemini 4 Carbon director that checks each take against your notes.
 
 [What is an MCP Server?](https://www.anthropic.com/news/model-context-protocol)
 
@@ -102,7 +102,7 @@ Generate images using Gemini image models
 | `aspect_ratio` | string *optional* | Output aspect ratio (e.g. `1:1`, `16:9`, `9:16`) |
 | `person_generation` | string *optional* | Policy for generating people: `dont_allow`, `allow_adult`, or `allow_all` |
 | `dry_run` | boolean *optional* | Return only the cost estimate; generates nothing |
-| `director_notes` | string *optional* | What the image must get right, in plain words. Gemini 4 Argon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
+| `director_notes` | string *optional* | What the image must get right, in plain words. Gemini 4 Carbon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
 | `max_retakes` | integer *optional* | Retakes the director may spend when a check fails, 0 to 2 (default 1) |
 
 **Available Models (GA):**
@@ -152,7 +152,7 @@ Generate videos using VEO models, which run on Vertex AI only (with GCS output a
 | `include_audio` | boolean *optional* | Enable audio generation (default `false`) |
 | `person_generation` | string *optional* | Policy for generating people: `allow_adult` or `allow_all` |
 | `dry_run` | boolean *optional* | Return only the cost estimate; generates nothing |
-| `director_notes` | string *optional* | What the clip must get right, in plain words. Gemini 4 Argon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
+| `director_notes` | string *optional* | What the clip must get right, in plain words. Gemini 4 Carbon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
 | `max_retakes` | integer *optional* | Retakes the director may spend when a check fails, 0 to 2 (default 1) |
 | `audio_prompt` | string *optional* | Audio description |
 | `negative_prompt` | string *optional* | Things to avoid in the video |
@@ -262,7 +262,7 @@ Generate video with **`gemini-omni-1.2-flash`**, the default for Omni, drafts an
 | `output_gcs_uri` | string *optional* | Deliver to an allowed Cloud Storage bucket on Vertex AI; ignored with a warning on the Gemini API. Vertex AI treats the URI as a prefix and writes the video to a new object under it (`gs://bucket/clips/fox.mp4` gives `gs://bucket/clips/fox.mp4/<number>.mp4`), so pass a prefix ending in `/`; a URI ending in a file name gets a warning. The response's `video_url` names the object written, and the server downloads it once (up to the 50 MB fetch cap) to measure its length and resolution. The safer delivery for a large output on Vertex AI, which comes back inline without it (see the notes below) |
 | `timeout_seconds` | integer *optional* | Deadline for the whole interaction (default 210). A render still running at the deadline keeps rendering and bills: the error names its `interaction_id`, and `get_omni_interaction` collects it. A request refused with a 429 is sent again after the wait it asks for (else 10s, then 20s), at most twice, while the deadline leaves a render's worth of time. A create that fails with a server error is never sent again, since it may already have started a billed render |
 | `dry_run` | boolean *optional* | Validate and quote without rendering |
-| `director_notes` | string *optional* | What the clip must get right, in plain words. Gemini 4 Argon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
+| `director_notes` | string *optional* | What the clip must get right, in plain words. Gemini 4 Carbon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
 | `max_retakes` | integer *optional* | Retakes the director may spend when a check fails, 0 to 2 (default 1). Each retake renders from your inputs again, not as an edit of the take before it |
 
 **Notes:**
@@ -431,7 +431,7 @@ Typical workflows:
 
 ## Virtual director
 
-`generate_image`, `generate_video` and `generate_video_omni` take optional `director_notes`: what the shot must get right, in plain words. Without them nothing changes: no extra call and no extra cost. With them, Gemini 4 Argon turns the notes into checks, each quoting the words it came from; the take renders exactly as it would without notes and is reviewed against every check (`pass`, `fail`, `unsure` or `not_applicable`, with where in the image or when in the clip the problem is); a clear fail buys a retake, up to `max_retakes` (0 to 2, default 1), with your prompt unchanged plus fix notes built from the checks. The response's `director` block lists the checks, every take with its results and costs, `chosen_take` and `retakes_used`; `cost` covers every take and every director call, and each take's sidecar manifest carries its review.
+`generate_image`, `generate_video` and `generate_video_omni` take optional `director_notes`: what the shot must get right, in plain words. Without them nothing changes: no extra call and no extra cost. With them, Gemini 4 Carbon turns the notes into checks, each quoting the words it came from; the take renders exactly as it would without notes and is reviewed against every check (`pass`, `fail`, `unsure` or `not_applicable`, with where in the image or when in the clip the problem is); a clear fail buys a retake, up to `max_retakes` (0 to 2, default 1), with your prompt unchanged plus fix notes built from the checks. The response's `director` block lists the checks, every take with its results and costs, `chosen_take` and `retakes_used`; `cost` covers every take and every director call, and each take's sidecar manifest carries its review.
 
 - No confidence number is reported; the states have not been compared with human labels.
 - A fail needs evidence, or it counts as `unsure`, and an `unsure` review stops instead of paying for a retake.
@@ -439,7 +439,7 @@ Typical workflows:
 - No check assesses a person's identity, likeness, age, sex or gender, race or ethnicity, health, emotion, attractiveness or body.
 - A `dry_run` with notes quotes the worst case. On the video tools, `timeout_seconds` bounds the whole directed call.
 
-`DIRECTOR_MODEL` selects `gemini-4-argon` (default) or `gemini-3.8-flash` (about a third of the price). On Vertex AI, director calls use the global endpoint.
+`DIRECTOR_MODEL` selects `gemini-4-carbon` (default) or `gemini-3.8-flash` (about a third of the price). On Vertex AI, director calls use the global endpoint. `gemini-4-argon`, which Google has deprecated, runs on Carbon with a warning.
 
 ---
 
@@ -529,7 +529,7 @@ Typical workflows:
 | `VIDEO_GCS_BUCKET` | Default bucket for large video output; also seeds the allowlist above |
 | `FASTMCP_HOST` | Bind address for the sse/streamable-http transports; `--host` wins over it |
 | `RUNNING_IN_CONTAINER` | Set to `true` by this image. Makes `DATA_FOLDER` mandatory and binds `0.0.0.0` instead of `127.0.0.1`. Leave it alone unless you are building your own image |
-| `DIRECTOR_MODEL` | Model for `director_notes` reviews: `gemini-4-argon` (default) or `gemini-3.8-flash` |
+| `DIRECTOR_MODEL` | Model for `director_notes` reviews: `gemini-4-carbon` (default) or `gemini-3.8-flash` |
 
 ---
 

@@ -302,7 +302,7 @@ async def test_cost_covers_every_take_and_every_director_call(
     block = payload["director"]
     renders = sum(t["render_cost"]["usd"] for t in block["takes"])
     per_call = actual_understanding_cost(
-        "gemini-4-argon",
+        "gemini-4-carbon",
         {
             "prompt_tokens": 2_000,
             "cached_tokens": 0,
@@ -345,7 +345,7 @@ async def test_a_manifest_reads_on_its_own(
     review = json.loads((harness.images_dir / "take-1.json").read_text())[
         "director_review"
     ]
-    assert review["model"] == "gemini-4-argon"
+    assert review["model"] == "gemini-4-carbon"
     assert review["director_notes"] == NOTES
     assert [c["id"] for c in review["checks"]] == ["n1", "n2"]
     assert review["checks"][0]["check"] == "The label reads GOLDEN HOUR."
@@ -355,6 +355,39 @@ async def test_a_manifest_reads_on_its_own(
     assert [r["id"] for r in review["results"]] == ["n1", "n2"]
     # The response keeps the context once, at the block, not on every take.
     assert "checks" not in payload["director"]["takes"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5.0)
+async def test_a_pinned_argon_director_calls_carbon_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DIRECTOR_MODEL", "gemini-4-argon")
+    harness = _Harness(tmp_path, monkeypatch, _response(DERIVED), PASSED)
+    payload = await harness.run(director_notes=NOTES)
+    assert payload["director"]["model"] == "gemini-4-carbon"
+    assert {c.kwargs["model"] for c in harness.director_calls} == {"gemini-4-carbon"}
+    assert any("runs on gemini-4-carbon" in w for w in payload["warnings"])
+    assert payload["director"]["cost"]["usd"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5.0)
+async def test_a_pinned_argon_quote_is_priced_on_carbon_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dry run sends nothing, so the warning cannot say anything ran."""
+    harness = _Harness(tmp_path, monkeypatch)
+    carbon = await harness.run(dry_run=True, director_notes=NOTES)
+    monkeypatch.setenv("DIRECTOR_MODEL", "gemini-4-argon")
+    argon = await harness.run(dry_run=True, director_notes=NOTES)
+    assert argon["director"] == carbon["director"]
+    assert argon["director"]["model"] == "gemini-4-carbon"
+    assert argon["director"]["director_estimated_cost"]["usd"] > 0
+    assert "warnings" not in carbon
+    [warning] = argon["warnings"]
+    assert "runs on gemini-4-carbon" in warning and " ran " not in warning
+    assert harness.director_calls == []
 
 
 @pytest.mark.asyncio

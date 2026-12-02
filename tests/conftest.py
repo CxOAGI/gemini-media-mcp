@@ -63,7 +63,7 @@ def _pin_the_calendar(monkeypatch: pytest.MonkeyPatch) -> None:
     tests to remember to ask for it would not have prevented it.
     """
     monkeypatch.setattr(omni, "_today", lambda: PINNED_TODAY)
-    # Understanding-model rates step up on published dates (Argon on
+    # Understanding-model rates step up on published dates (Carbon on
     # 2026-12-01, 3.8 Flash on 2027-01-01); unpinned, a quote assertion would
     # change on those days.
     monkeypatch.setattr(pricing, "_today", lambda: PINNED_TODAY)

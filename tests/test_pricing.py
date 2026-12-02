@@ -1238,18 +1238,18 @@ def test_source_notes_only_point_at_pages_the_module_actually_used() -> None:
         ("2026-12-01", 4.00, 20.00),
     ],
 )
-def test_argon_rates_step_up_on_their_published_day(
+def test_carbon_rates_step_up_on_their_published_day(
     day: str, input_rate: float, output_rate: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ "$2.00 through November 30, 2026." / "$4.00 starting December 1, 2026."
-    and $10 / $20 output, thinking included."""
+    """$2.00 input through November 30, 2026, $4.00 from December 1, and
+    $10 / $20 output, thinking included: Argon's rates and step."""
     import datetime
 
     import src.pricing as pricing
 
     monkeypatch.setattr(pricing, "_today", lambda: datetime.date.fromisoformat(day))
     estimate = pricing.estimate_understanding_cost(
-        "gemini-4-argon", 1_000_000, 1_000_000
+        "gemini-4-carbon", 1_000_000, 1_000_000
     )
     assert estimate is not None
     assert estimate.usd == pytest.approx(input_rate + output_rate)
@@ -1278,7 +1278,7 @@ def test_a_metered_call_bills_thinking_as_output_and_cache_hits_at_the_cached_ra
 
     monkeypatch.setattr(pricing, "_today", lambda: datetime.date(2026, 12, 2))
     cost = pricing.actual_understanding_cost(
-        "gemini-4-argon",
+        "gemini-4-carbon",
         {
             "prompt_tokens": 10_000,
             "cached_tokens": 4_000,
@@ -1298,9 +1298,9 @@ def test_the_quote_bounds_any_bill_at_the_output_cap(
     only lowers the bill, so the quote at the cap is a ceiling."""
     import src.pricing as pricing
 
-    quote = pricing.estimate_understanding_cost("gemini-4-argon", 5_000, 8_192)
+    quote = pricing.estimate_understanding_cost("gemini-4-carbon", 5_000, 8_192)
     worst = pricing.actual_understanding_cost(
-        "gemini-4-argon",
+        "gemini-4-carbon",
         {
             "prompt_tokens": 5_000,
             "cached_tokens": 0,
@@ -1309,7 +1309,7 @@ def test_the_quote_bounds_any_bill_at_the_output_cap(
         },
     )
     cached = pricing.actual_understanding_cost(
-        "gemini-4-argon",
+        "gemini-4-carbon",
         {
             "prompt_tokens": 5_000,
             "cached_tokens": 5_000,
@@ -1325,7 +1325,60 @@ def test_unknown_understanding_models_and_missing_usage_are_unpriced() -> None:
     import src.pricing as pricing
 
     assert pricing.estimate_understanding_cost("gemini-2.5-flash", 1, 1) is None
-    assert pricing.actual_understanding_cost("gemini-4-argon", None) is None
+    assert pricing.actual_understanding_cost("gemini-4-carbon", None) is None
+    # The director never calls Argon now, so it has no rate to fall back on.
+    assert pricing.estimate_understanding_cost("gemini-4-argon", 1, 1) is None
+
+
+@pytest.mark.parametrize(
+    ("model", "last_intro_day", "first_standard_day"),
+    [
+        ("gemini-4-carbon", "2026-11-30", "2026-12-01"),
+        ("gemini-3.8-flash", "2026-12-31", "2027-01-01"),
+    ],
+)
+def test_the_vertex_credit_caveat_ends_with_the_introductory_rate(
+    model: str,
+    last_intro_day: str,
+    first_standard_day: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 50% credit is how Vertex pays the introductory rate; a cost at the
+    standard rate that still mentioned it would misdescribe the invoice."""
+    import datetime
+
+    import src.pricing as pricing
+
+    usage = {"prompt_tokens": 1_000, "output_tokens": 200}
+    for day, mentioned in ((last_intro_day, True), (first_standard_day, False)):
+        monkeypatch.setattr(
+            pricing, "_today", lambda d=day: datetime.date.fromisoformat(d)
+        )
+        for cost in (
+            pricing.estimate_understanding_cost(model, 1_000, 200),
+            pricing.actual_understanding_cost(model, usage),
+        ):
+            assert cost is not None and cost.source_note is not None
+            assert ("50% credits" in cost.source_note) is mentioned, (day, cost)
+            assert "global endpoint" in cost.source_note
+
+
+def test_carbon_costs_report_the_day_its_rates_were_read() -> None:
+    """Carbon replaced Argon after the last full re-read, so its costs carry
+    their own date; 3.8 Flash was read on PRICING_AS_OF and reports that."""
+    import src.pricing as pricing
+
+    usage = {"prompt_tokens": 1_000, "output_tokens": 200}
+    for cost in (
+        pricing.estimate_understanding_cost("gemini-4-carbon", 1_000, 200),
+        pricing.actual_understanding_cost("gemini-4-carbon", usage),
+    ):
+        assert pricing.cost_to_dict(cost)["pricing_as_of"] == "2026-12-01"
+    for cost in (
+        pricing.estimate_understanding_cost("gemini-3.8-flash", 1_000, 200),
+        pricing.actual_understanding_cost("gemini-3.8-flash", usage),
+    ):
+        assert pricing.cost_to_dict(cost)["pricing_as_of"] == pricing.PRICING_AS_OF
 
 
 def test_actual_image_cost_bills_text_the_modality_list_left_out() -> None:

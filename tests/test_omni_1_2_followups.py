@@ -1281,7 +1281,8 @@ async def test_a_render_interaction_is_still_continued_by_id(
 
 
 def test_a_directed_total_says_why_its_note_and_date_are_not_its_renders() -> None:
-    """A 1.2 render (verified 2026-11-06) plus director calls (2026-10-26)."""
+    """A 1.2 render (verified 2026-11-06) plus 3.8 Flash director calls
+    (2026-10-26)."""
     from src.pricing import (
         actual_understanding_cost,
         cost_to_dict,
@@ -1292,7 +1293,7 @@ def test_a_directed_total_says_why_its_note_and_date_are_not_its_renders() -> No
     render = estimate_video_cost(omni.OMNI_1_2_MODEL, 3.03, resolution="360p")
     assert render is not None
     review = actual_understanding_cost(
-        "gemini-4-argon", {"prompt_token_count": 1000, "candidates_token_count": 200}
+        "gemini-3.8-flash", {"prompt_token_count": 1000, "candidates_token_count": 200}
     )
     total = cost_to_dict(sum_costs([render, review], label="directed render"))
     assert total is not None
