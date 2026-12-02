@@ -198,7 +198,7 @@ class TestMCPIntegration:
 
     @requires_api
     async def test_director_reviews_an_image_against_its_notes(self, temp_data_folder):
-        """The live check the director's requests need: Argon accepts the
+        """The live check the director's requests need: Carbon accepts the
         derive and review calls (response schema, thinking level, media
         resolution) on whichever backend is configured, and the review reaches
         a verdict instead of abstaining on a configuration error."""

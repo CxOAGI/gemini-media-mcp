@@ -1643,12 +1643,18 @@ def pricing_coverage() -> dict[str, Any]:
 # served from the implicit cache at a cached rate. Both models launched on
 # introductory rates that step up on a published date, so each record is a
 # list of dated steps. Read from the Gemini Developer API pricing page on
-# PRICING_AS_OF:
+# PRICING_AS_OF, except Carbon, which replaced Argon afterwards and carries
+# its own date (_CARBON_PRICING_AS_OF):
 #
-#   gemini-4-argon    input  "$2.00 through November 30, 2026." /
-#                            "$4.00 starting December 1, 2026."
+#   gemini-4-carbon   input $2.00 through November 30, 2026, then $4.00
 #                     output (including thinking tokens) $10.00 / $20.00
 #                     context caching $0.10 / $0.20, "Implicit caching only"
+#                     Google's Argon deprecation notice gives Carbon Argon's
+#                     rates and the same December 1, 2026 step, and the
+#                     pricing page lists $4.00 / $20.00 / $0.20. The
+#                     introductory step starts on 2026-11-10, the day Google
+#                     posted Carbon's developer guide; only its end changes
+#                     a price.
 #   gemini-3.8-flash  input $0.75 / $1.50, output $3.75 / $7.50,
 #                     caching $0.075 / $0.15; the step is January 1, 2027.
 #
@@ -1674,6 +1680,8 @@ class UnderstandingModelPricing:
     steps: tuple[UnderstandingRateStep, ...]
     source: str
     source_note: str | None = None
+    # ISO date this record was verified, when that was after PRICING_AS_OF.
+    as_of: str | None = None
 
     def rates_on(self, day: datetime.date) -> UnderstandingRateStep:
         """The step in force on ``day``."""
@@ -1692,14 +1700,19 @@ _UNDERSTANDING_SOURCE_NOTE = (
     "standard rate and a credit."
 )
 
+# gemini-4-carbon's rates, read on the Gemini Developer API pricing page the
+# day the director moved to it from the deprecated gemini-4-argon.
+_CARBON_PRICING_AS_OF = "2026-12-01"
+
 _UNDERSTANDING_PRICING: dict[str, UnderstandingModelPricing] = {
-    "gemini-4-argon": UnderstandingModelPricing(
+    "gemini-4-carbon": UnderstandingModelPricing(
         steps=(
-            UnderstandingRateStep("2026-10-13", 2.00, 10.00, 0.10),
+            UnderstandingRateStep("2026-11-10", 2.00, 10.00, 0.10),
             UnderstandingRateStep("2026-12-01", 4.00, 20.00, 0.20),
         ),
         source=_SRC_GEMINI_API,
         source_note=_UNDERSTANDING_SOURCE_NOTE,
+        as_of=_CARBON_PRICING_AS_OF,
     ),
     "gemini-3.8-flash": UnderstandingModelPricing(
         steps=(
@@ -1754,6 +1767,7 @@ def estimate_understanding_cost(
         },
         source=pricing.source,
         source_note=pricing.source_note,
+        as_of=pricing.as_of,
     )
 
 
@@ -1798,4 +1812,5 @@ def actual_understanding_cost(
         },
         source=pricing.source,
         source_note=pricing.source_note,
+        as_of=pricing.as_of,
     )

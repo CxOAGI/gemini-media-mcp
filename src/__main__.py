@@ -4289,7 +4289,7 @@ mcp = FastMCP(
         "generate_bridge join shots; edit_video and loop_extend revise and "
         "extend footage. Every generation tool takes dry_run to return a cost "
         "estimate before spending. generate_image, generate_video and "
-        "generate_video_omni take director_notes: Gemini 4 Argon turns them "
+        "generate_video_omni take director_notes: Gemini 4 Carbon turns them "
         "into checks, reviews each take against them, and retakes on a fail."
     ),
     lifespan=app_lifespan,
@@ -4376,7 +4376,7 @@ def _named(references: list[Any]) -> str:
 def _director_client(app_ctx: AppContext) -> genai.Client:
     """The client the director's understanding calls go through.
 
-    Argon is served only from the global, us and eu locations on Vertex, so a
+    Carbon is served only from the global, us and eu locations on Vertex, so a
     Vertex deployment uses the global-location client omni already keeps; on
     the Gemini API the primary client serves it as-is.
     """
@@ -4859,6 +4859,9 @@ async def _directed_unguarded(
         model = director.director_model()
     except ValueError as exc:
         return _error(str(exc))
+    rerouted = director.director_model_reroute_warning()
+    if rerouted:
+        warnings.append(rerouted)
 
     supplied = references or []
     over_limit = [
@@ -5531,7 +5534,7 @@ async def generate_image(
             1. First call: generate_image(prompt="Draw a cat") → returns thought_signature_url
             2. Second call: generate_image(prompt="Make it orange", thought_signature_url=<from step 1>)
         director_notes: Optional. What the image must get right, in plain
-            words ("the label reads GOLDEN HOUR in serif capitals; no people in the shot"). Gemini 4 Argon turns the notes into checks,
+            words ("the label reads GOLDEN HOUR in serif capitals; no people in the shot"). Gemini 4 Carbon turns the notes into checks,
             reviews the image against them, and when a check fails
             renders again with fix notes, up to max_retakes times. The response
             then carries a `director` block with each check's state on every
@@ -6415,7 +6418,7 @@ async def generate_video(
             Raise it when your host allows a longer call; 4K is the slowest
             tier.
         director_notes: Optional. What the clip must get right, in plain
-            words ("the mug turns left to right; the logo stays readable; no hands enter the frame"). Gemini 4 Argon turns the notes into checks,
+            words ("the mug turns left to right; the logo stays readable; no hands enter the frame"). Gemini 4 Carbon turns the notes into checks,
             reviews the clip against them, sampling it at 4 frames a second, and when a check fails
             renders again with fix notes, up to max_retakes times. The response
             then carries a `director` block with each check's state on every
@@ -8579,7 +8582,7 @@ async def generate_video_omni(
         dry_run: Return the cost estimate and warnings, and render nothing.
         director_notes: Optional. What the clip must get right, in plain
             words ("the mug turns left to right; the logo stays readable; no
-            hands enter the frame"). Gemini 4 Argon turns the notes into
+            hands enter the frame"). Gemini 4 Carbon turns the notes into
             checks, reviews the clip against them, sampling it at 4 frames a
             second, and when a check fails renders again with fix notes, up
             to max_retakes times. The response then carries a `director`

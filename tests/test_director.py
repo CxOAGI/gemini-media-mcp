@@ -68,12 +68,28 @@ def test_director_model_comes_from_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(director.DIRECTOR_MODEL_ENV, raising=False)
-    assert director.director_model() == "gemini-4-argon"
+    assert director.director_model() == "gemini-4-carbon"
+    assert director.director_model_reroute_warning() is None
     monkeypatch.setenv(director.DIRECTOR_MODEL_ENV, "gemini-3.8-flash")
     assert director.director_model() == "gemini-3.8-flash"
+    assert director.director_model_reroute_warning() is None
     monkeypatch.setenv(director.DIRECTOR_MODEL_ENV, "gemini-2.5-flash")
     with pytest.raises(ValueError, match="not a director model"):
         director.director_model()
+
+
+def test_a_pinned_argon_runs_on_carbon_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Google redirects gemini-4-argon to gemini-4-carbon on 2026-12-15; a
+    deployment that pinned the old default keeps working, and is told."""
+    monkeypatch.setenv(director.DIRECTOR_MODEL_ENV, "gemini-4-argon")
+    assert director.director_model() == "gemini-4-carbon"
+    warning = director.director_model_reroute_warning()
+    assert warning is not None
+    assert "DIRECTOR_MODEL=gemini-4-argon is retired" in warning
+    assert "runs on gemini-4-carbon" in warning
+    assert "2026-12-15" in warning
 
 
 # --------------------------------------------------------------------------
@@ -481,13 +497,13 @@ def test_errors_become_abstention_reasons(exc: BaseException, reason: str) -> No
 @pytest.mark.asyncio
 @pytest.mark.timeout(5.0)
 async def test_the_call_makes_one_request_with_no_sampling_parameters() -> None:
-    """Argon ignores temperature/top_p/top_k and rejects candidate_count; the
+    """Carbon ignores temperature/top_p/top_k and fixes candidate_count; the
     SDK re-sends a CONTINUATION response unless told not to."""
     client = MagicMock()
     client.models.generate_content.return_value = _response('{"c":[]}')
     outcome = await director.call_model(
         client,
-        "gemini-4-argon",
+        "gemini-4-carbon",
         system="sys",
         parts=[director.media_label("S")],
         schema=director.REVIEW_SCHEMA,
@@ -499,7 +515,7 @@ async def test_the_call_makes_one_request_with_no_sampling_parameters() -> None:
     assert outcome.status == "ok"
     kwargs = client.models.generate_content.call_args.kwargs
     config = kwargs["config"]
-    assert kwargs["model"] == "gemini-4-argon"
+    assert kwargs["model"] == "gemini-4-carbon"
     assert config.automatic_continuation is False
     assert config.thinking_config.thinking_level.value == "MEDIUM"
     assert config.thinking_config.thinking_budget is None
@@ -520,7 +536,7 @@ async def test_a_failing_call_is_an_outcome_not_an_exception() -> None:
     )
     outcome = await director.call_model(
         client,
-        "gemini-4-argon",
+        "gemini-4-carbon",
         system="s",
         parts=[],
         schema=director.DERIVE_SCHEMA,
@@ -576,7 +592,7 @@ def test_the_derive_estimate_covers_the_notes() -> None:
 async def _call(client: Any, timeout_s: float = 120.0) -> Any:
     return await director.call_model(
         client,
-        "gemini-4-argon",
+        "gemini-4-carbon",
         system="s",
         parts=[],
         schema=director.REVIEW_SCHEMA,
