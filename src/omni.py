@@ -2071,8 +2071,9 @@ def _interactions(client: Any) -> Any:
     """``client.interactions``, resending only refusals that started nothing.
 
     google-genai's Interactions resource resends a 408, 409, 429 or 5xx up to
-    3 more times, 0.5s, 1s and 2s apart. Measured against a stub, a create
-    answered 503 went out 4 times. Narrowed here on this client's
+    4 more times, 0.5s, 1s, 2s and 4s apart. Measured against a stub on
+    google-genai 3.8.0, a create answered 503 went out 5 times (2.x sent it
+    4 times). Narrowed here on this client's
     Interactions resource alone: the models.* calls the Veo and image tools
     make have their own retry settings, which default to none. Status reads
     lose the SDK's 5xx resends with it, and _poll_error_is_transient reads

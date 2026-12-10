@@ -126,6 +126,8 @@ def test_every_model_the_server_accepts_is_priced() -> None:
 
 def test_known_models_includes_current_retired_and_video_ids() -> None:
     models = known_models()
+    assert "gemini-nano-banana-3" in models
+    assert "gemini-nano-banana-2.1" in models
     assert "gemini-3.1-flash-image" in models
     assert "imagen-4.0-generate-001" in models
     assert "veo-3.1-generate-001" in models
@@ -141,6 +143,8 @@ def test_priced_models_are_the_canonical_ids_only() -> None:
         "gemini-3-pro-image",
         "gemini-3.1-flash-image",
         "gemini-3.1-flash-lite-image",
+        "gemini-nano-banana-2.1",
+        "gemini-nano-banana-3",
         "gemini-omni-1.2-flash",
         OMNI_PREVIEW_MODEL,
         "veo-3.1-fast-generate-001",
@@ -264,8 +268,81 @@ def test_unsupported_size_prices_at_the_model_default() -> None:
 
 
 def test_unknown_image_size_returns_none() -> None:
-    assert estimate_image_cost("gemini-3.1-flash-image", "8K") is None
+    assert estimate_image_cost("gemini-3.1-flash-image", "16K") is None
     assert estimate_image_cost("gemini-3.1-flash-image", "huge") is None
+
+
+@pytest.mark.parametrize(
+    ("size", "tokens", "usd"),
+    [
+        ("1K", 1120, 0.0336),
+        ("2K", 1680, 0.0504),
+        ("4K", 3780, 0.1134),
+        ("8K", 11340, 0.3402),
+    ],
+)
+def test_nano_banana_3_prices_follow_the_published_token_counts(
+    size: str, tokens: int, usd: float
+) -> None:
+    """$30 per 1M image output tokens, at the count Google publishes per size."""
+    estimate = estimate_image_cost("gemini-nano-banana-3", size)
+    assert estimate is not None
+    assert estimate.breakdown["output_image_tokens"] == tokens
+    assert estimate.usd == pytest.approx(usd)
+    assert estimate.source in PRICING_SOURCES.values()
+
+
+def test_nano_banana_2_1_is_priced_as_nano_banana_3_through_4k() -> None:
+    for size in ("1K", "2K", "4K"):
+        newer = estimate_image_cost("gemini-nano-banana-3", size)
+        older = estimate_image_cost("gemini-nano-banana-2.1", size)
+        assert newer is not None and older is not None
+        assert older.usd == newer.usd
+
+
+def test_8k_is_priced_only_where_it_renders() -> None:
+    """8K is Nano Banana 3's alone. Asked of another model, src/image.py drops
+    the size and the model renders its default, so that is what is priced."""
+    for model in (
+        "gemini-nano-banana-2.1",
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image",
+        "gemini-3.1-flash-lite-image",
+    ):
+        at_8k = estimate_image_cost(model, "8K")
+        at_1k = estimate_image_cost(model, "1K")
+        assert at_8k is not None and at_1k is not None
+        assert at_8k.usd == at_1k.usd, model
+        assert "unsupported" in at_8k.detail
+
+
+def test_the_nano_banana_rows_report_the_day_they_were_read() -> None:
+    """Read on 2026-12-08, after the last full re-read, so their costs say so
+    and the older rows keep the date of that re-read."""
+    newer = cost_to_dict(estimate_image_cost("gemini-nano-banana-3"))
+    older = cost_to_dict(estimate_image_cost("gemini-3-pro-image"))
+    assert newer is not None and older is not None
+    assert newer["pricing_as_of"] == "2026-12-08"
+    assert older["pricing_as_of"] == PRICING_AS_OF
+    usage = FakeUsageMetadata(prompt_token_count=10, candidates_token_count=1120)
+    metered = cost_to_dict(actual_image_cost("gemini-nano-banana-3", usage, "1K", 1))
+    assert metered is not None
+    assert metered["pricing_as_of"] == "2026-12-08"
+
+
+def test_a_layer_stack_is_metered_at_the_image_rate_for_every_layer() -> None:
+    """MEASURED 2026-12-08: a three-layer decomposition reported 3360 image
+    tokens, 2849 thinking tokens and 1217 input tokens, and billed $0.124."""
+    usage = {
+        "prompt_token_count": 1217,
+        "candidates_token_count": 3360,
+        "thoughts_token_count": 2849,
+        "candidates_tokens_details": [{"modality": "IMAGE", "token_count": 3360}],
+    }
+    cost = actual_image_cost("gemini-nano-banana-3", usage, "1K", 3)
+    assert cost is not None and cost.is_estimate is False
+    assert cost.breakdown["output_image_usd"] == pytest.approx(3 * 0.0336)
+    assert cost.usd == pytest.approx(0.1240, abs=5e-5)
 
 
 def test_unknown_image_model_returns_none_and_never_raises() -> None:
@@ -306,9 +383,9 @@ def test_sunset_ids_price_as_their_replacement(
 
 def test_unlisted_imagen_id_falls_back_like_src_image_does() -> None:
     # src/image.py reroutes any imagen-* ID it does not recognize.
-    assert resolve_model_id("imagen-5.0-hypothetical-001") == "gemini-3.1-flash-image"
+    assert resolve_model_id("imagen-5.0-hypothetical-001") == "gemini-nano-banana-3"
     estimate = estimate_image_cost("imagen-5.0-hypothetical-001")
-    reference = estimate_image_cost("gemini-3.1-flash-image")
+    reference = estimate_image_cost("gemini-nano-banana-3")
     assert estimate is not None and reference is not None
     assert estimate.usd == reference.usd
 
@@ -631,7 +708,7 @@ def test_actual_image_cost_ignores_nonsense_token_counts() -> None:
 def test_actual_image_cost_resolves_superseded_ids() -> None:
     usage = FakeUsageMetadata(prompt_token_count=0, candidates_token_count=1120)
     superseded = actual_image_cost("gemini-2.5-flash-image", usage, "1K", 1)
-    current = actual_image_cost("gemini-3.1-flash-image", usage, "1K", 1)
+    current = actual_image_cost("gemini-3.1-flash-lite-image", usage, "1K", 1)
     assert superseded is not None and current is not None
     assert superseded.usd == current.usd
 
@@ -825,9 +902,10 @@ def test_describe_model_pricing_exposes_rates_and_source() -> None:
     assert image is not None
     assert image["kind"] == "image"
     # Reports the model that will really be billed, plus what was asked for.
-    assert image["model"] == "gemini-3.1-flash-image"
+    assert image["model"] == "gemini-nano-banana-3"
     assert image["requested_model"] == "imagen-4.0-generate-001"
-    assert image["usd_per_image"]["1K"] == pytest.approx(0.0672)
+    assert image["usd_per_image"]["1K"] == pytest.approx(0.0336)
+    assert image["usd_per_image"]["8K"] == pytest.approx(0.3402)
     assert image["source"] in PRICING_SOURCES.values()
 
     video = describe_model_pricing("veo-3.1-fast-generate-001")
@@ -893,7 +971,8 @@ def test_every_superseded_id_prices_as_its_own_replacement(image_size: str) -> N
 def test_the_two_preview_aliases_do_not_collapse_onto_one_price() -> None:
     """A regression guard with teeth: the pro and flash previews must stay
     distinct. If a refactor routed both through one fallback target this is
-    the assertion that fails."""
+    the assertion that fails. Google's table sends the flash preview to
+    gemini-nano-banana-3 and the pro preview to gemini-3-pro-image."""
     from src.pricing import estimate_image_cost
 
     pro = estimate_image_cost("gemini-3-pro-image-preview", "4K", 1)
@@ -901,7 +980,7 @@ def test_the_two_preview_aliases_do_not_collapse_onto_one_price() -> None:
     assert pro is not None and flash is not None
     assert pro.usd > flash.usd, "pro preview must not be priced at flash rates"
     assert pro.usd == estimate_image_cost("gemini-3-pro-image", "4K", 1).usd
-    assert flash.usd == estimate_image_cost("gemini-3.1-flash-image", "4K", 1).usd
+    assert flash.usd == estimate_image_cost("gemini-nano-banana-3", "4K", 1).usd
 
 
 def test_a_negative_duration_is_declined_not_snapped_to_the_floor() -> None:
@@ -1482,3 +1561,50 @@ def test_a_measured_upscale_is_metered_without_the_encoder_allowance() -> None:
     assert metered.is_estimate is False
     assert metered.breakdown["seconds"] == 6.0
     assert metered.usd == pytest.approx(6.0 * 2896 * 12.0 / 1_000_000)
+
+
+def test_a_reported_split_that_names_no_image_bills_no_image() -> None:
+    """A pure-vector SVG reports TEXT alone. The fallback that attributes a
+    rendered image's tokens first billed its 600 text tokens at the image
+    rate, $0.018 for $0.0045."""
+    usage = {
+        "prompt_token_count": 0,
+        "candidates_token_count": 600,
+        "candidates_tokens_details": [{"modality": "TEXT", "token_count": 600}],
+    }
+    cost = actual_image_cost("gemini-nano-banana-3", usage, "2K", n=1)
+    assert cost is not None and not cost.is_estimate
+    assert cost.usd == pytest.approx(600 * 7.50 / 1_000_000)
+    assert cost.breakdown["output_image_tokens"] == 0.0
+
+
+def test_an_input_count_left_out_is_not_reported_as_zero() -> None:
+    """A live 2K upscale came back with no prompt_token_count at all. The
+    cost said "0 input tokens", which reads as Google billing none."""
+    output = {
+        "candidates_token_count": 1680,
+        "candidates_tokens_details": [{"modality": "IMAGE", "token_count": 1680}],
+    }
+    missing = actual_image_cost("gemini-nano-banana-3", output, "2K", n=1)
+    assert missing is not None
+    assert missing.usd == pytest.approx(0.0504)
+    assert "input tokens not reported" in missing.detail
+    assert "0 input tokens" not in missing.detail
+    zero = actual_image_cost(
+        "gemini-nano-banana-3", {**output, "prompt_token_count": 0}, "2K", n=1
+    )
+    assert zero is not None and "0 input tokens" in zero.detail
+
+
+def test_an_svg_quote_is_its_floor_and_names_the_price_of_a_layer() -> None:
+    from src.pricing import estimate_svg_cost
+
+    floor = estimate_svg_cost("gemini-nano-banana-3", None)
+    assert floor is not None and floor.usd == 0.0 and floor.is_estimate
+    assert floor.breakdown["usd_per_raster_layer"] == pytest.approx(0.0504)
+    redrawn = estimate_svg_cost("gemini-nano-banana-3", "4K", source_images=1)
+    assert redrawn is not None and redrawn.usd == pytest.approx(1120 * 1.5 / 1e6)
+    assert redrawn.breakdown["usd_per_raster_layer"] == pytest.approx(0.0504)
+    small = estimate_svg_cost("gemini-nano-banana-3", "1K")
+    assert small is not None
+    assert small.breakdown["usd_per_raster_layer"] == pytest.approx(0.0336)

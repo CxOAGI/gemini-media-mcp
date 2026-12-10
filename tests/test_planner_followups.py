@@ -29,7 +29,7 @@ from src.routing import (
     plan_generation,
 )
 
-FLASH = "gemini-3.1-flash-image"
+NANO_BANANA_3 = "gemini-nano-banana-3"
 LITE_IMAGE = "gemini-3.1-flash-lite-image"
 PRO_IMAGE = "gemini-3-pro-image"
 VEO_FAST = "veo-3.1-fast-generate-001"
@@ -114,8 +114,8 @@ def test_storyboard_route_leads_the_workflow_over_the_animatic() -> None:
     [
         # A throwaway storyboard defaults to cheap -> the cheapest renderer.
         ("cheap", LITE_IMAGE),
-        # A balanced board -> the flash default, exactly as the tool defaults.
-        ("balanced", FLASH),
+        # A balanced board -> the default model, exactly as the tool defaults.
+        ("balanced", NANO_BANANA_3),
     ],
 )
 def test_storyboard_route_cost_equals_estimate_image_cost(

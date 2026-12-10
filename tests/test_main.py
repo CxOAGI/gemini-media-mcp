@@ -391,6 +391,40 @@ def test_create_gemini_api_client_builds_client_with_key(
     assert create_gemini_api_client() is fake
 
 
+@pytest.mark.parametrize("build", [create_client, create_gemini_api_client])
+def test_gemini_api_clients_speak_v1beta(
+    build: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """google-genai 3.x defaults the Developer API to v1; the server names v1beta.
+
+    v1 serves neither the Nano Banana 3 request fields nor every model the
+    server calls, and the environment must not be able to move it either.
+    """
+    monkeypatch.setenv("GEMINI_API_KEY", "stub-key-not-real")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1")
+    client = build()
+    assert client._api_client._http_options.api_version == "v1beta"
+    assert client._api_client.vertexai is False
+
+
+def test_gemini_api_client_kwargs_keep_the_callers_http_options() -> None:
+    from google.genai import types
+
+    from src.credentials import gemini_api_client_kwargs
+
+    timed = gemini_api_client_kwargs(
+        "k", http_options=types.HttpOptions(timeout=30_000)
+    )
+    assert timed["http_options"].timeout == 30_000
+    assert timed["http_options"].api_version == "v1beta"
+
+    named = gemini_api_client_kwargs(
+        "k", http_options=types.HttpOptions(api_version="v1alpha")
+    )
+    assert named["http_options"].api_version == "v1alpha"
+
+
 def test_client_for_video_model_uses_main_client_for_non_lite(
     tmp_path: Path,
 ) -> None:
@@ -3825,7 +3859,10 @@ async def test_dry_run_prices_the_model_that_would_actually_run(
         )[0].text
     )
     assert retired["requested_model"] == "imagen-4.0-generate-001"
-    assert retired["model"] == "gemini-3.1-flash-image"
+    assert retired["model"] == "gemini-nano-banana-3"
+    # Priced as the replacement at the size asked for, which it renders.
+    assert retired["image_size"] == "4K"
+    assert retired["estimated_cost"]["usd"] == pytest.approx(0.1134, rel=1e-3)
 
     # flash-lite cannot do 4K, so the estimate must be for its default size.
     lite = json.loads(
@@ -4021,7 +4058,9 @@ async def test_generate_storyboard_dry_run_prices_every_shot(
     payload = json.loads(result[0].text)
     assert payload["dry_run"] is True
     assert payload["shots"] == 4
-    assert payload["estimated_cost"]["usd"] == pytest.approx(0.0672 * 4, rel=1e-3)
+    # The default keyframe model is gemini-nano-banana-3: $0.0336 a 1K frame.
+    assert payload["model"] == "gemini-nano-banana-3"
+    assert payload["estimated_cost"]["usd"] == pytest.approx(0.0336 * 4, rel=1e-3)
 
 
 @pytest.mark.asyncio
@@ -4181,7 +4220,7 @@ async def test_storyboard_logs_a_substitution_once_not_once_per_shot(
         )
 
     # The impl is handed the resolved model, so it has nothing left to reroute.
-    assert seen_models == ["gemini-3.1-flash-image"] * 4
+    assert seen_models == ["gemini-nano-banana-3"] * 4
     reroutes = [r for r in caplog.records if "2026-08-17" in r.getMessage()]
     assert len(reroutes) == 1, f"expected one reroute log, got {len(reroutes)}"
 

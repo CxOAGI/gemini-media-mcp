@@ -144,6 +144,9 @@ class TestMCPIntegration:
             expected_tools = {
                 "plan_generation",
                 "generate_image",
+                "upscale_image",
+                "decompose_image",
+                "generate_svg",
                 "generate_storyboard",
                 "generate_video",
                 "generate_transition",

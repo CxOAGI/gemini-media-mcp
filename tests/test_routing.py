@@ -4,6 +4,8 @@ The router is pure, deterministic, rule-based logic, so everything here is a
 plain call: no fixtures for clients, no network, no filesystem.
 """
 
+import itertools
+import random
 import sys
 from types import ModuleType
 from typing import Any, Literal, cast
@@ -39,6 +41,8 @@ from src.routing import (
     resolve_request,
 )
 
+NANO_BANANA_3 = "gemini-nano-banana-3"
+NANO_BANANA_2_1 = "gemini-nano-banana-2.1"
 FLASH = "gemini-3.1-flash-image"
 LITE_IMAGE = "gemini-3.1-flash-lite-image"
 PRO_IMAGE = "gemini-3-pro-image"
@@ -410,7 +414,9 @@ def test_ambiguous_intent_defaults_to_image_with_a_note() -> None:
         # A throwaway render goes to the cheap, fast tier.
         ("a quick rough sketch of a cat", None, LITE_IMAGE),
         # 4K removes lite from the race entirely.
-        ("a 4k picture of a cat", None, FLASH),
+        ("a 4k picture of a cat", None, NANO_BANANA_3),
+        # 8K is one model's alone.
+        ("an 8k picture of a cat", None, NANO_BANANA_3),
     ],
 )
 def test_image_ranking(
@@ -425,8 +431,1129 @@ def test_image_ranking(
 
 def test_image_routes_are_ranked_by_descending_score() -> None:
     plan = plan_generation("a picture of a cat")
-    scores = [route.score for route in plan.routes]
+    scores = [route.score for route in plan.routes if route.model != FLASH]
     assert scores == sorted(scores, reverse=True)
+
+
+def test_a_deprecated_image_model_ranks_last_and_says_why() -> None:
+    """gemini-3.1-flash-image still runs, so it is still offered, but after
+    every model Google has not deprecated, whatever it scores."""
+    plan = plan_generation("a picture of a cat")
+    last = plan.routes[-1]
+    assert last.model == FLASH
+    assert last.score > plan.routes[-2].score, "ranked on deprecation, not score"
+    assert any(
+        "Deprecated" in caveat and NANO_BANANA_3 in caveat for caveat in last.caveats
+    )
+    assert not any("Deprecated" in c for r in plan.routes[:-1] for c in r.caveats)
+
+
+def test_a_pinned_deprecated_image_model_is_still_the_plan() -> None:
+    plan = plan_generation("a picture of a cat", RoutingConstraints(pinned_model=FLASH))
+    assert [route.model for route in plan.routes] == [FLASH]
+    assert plan.is_satisfiable
+
+
+# ---------------------------------------------------------------------------
+# Work only gemini-nano-banana-3 does
+# ---------------------------------------------------------------------------
+
+OTHER_IMAGE_MODELS = {NANO_BANANA_2_1, FLASH, LITE_IMAGE, PRO_IMAGE}
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "a game icon of a compass with a transparent background",
+        "a sticker of a fox as a transparent png",
+        "cut out the espresso machine onto a transparent background",
+        "a logo with alpha channel",
+    ],
+)
+def test_a_transparent_background_is_planned_on_the_one_model_that_has_it(
+    intent: str,
+) -> None:
+    """generate_image refuses the request on any other model, so a route to
+    one would be a route to a refusal."""
+    plan = plan_generation(intent)
+    [route] = plan.routes
+    assert (route.tool, route.model) == ("generate_image", NANO_BANANA_3)
+    assert route.params["background"] == "transparent"
+    assert "a transparent background" in route.rationale
+    rejected = {r.model: r.reason for r in plan.rejected}
+    assert set(rejected) == OTHER_IMAGE_MODELS
+    assert all(
+        "cannot render a transparent background" in why for why in rejected.values()
+    )
+
+
+def test_a_cheap_transparent_brief_does_not_fall_to_a_model_without_alpha() -> None:
+    """Budget ranks the models that can do the job; it does not readmit one
+    that cannot."""
+    plan = plan_generation(
+        "a quick rough sketch of a cat with a transparent background",
+        RoutingConstraints(budget="cheap"),
+    )
+    assert [route.model for route in plan.routes] == [NANO_BANANA_3]
+
+
+def test_a_pin_that_cannot_render_alpha_is_a_conflict_with_a_fix() -> None:
+    plan = plan_generation(
+        "an icon with a transparent background",
+        RoutingConstraints(pinned_model=PRO_IMAGE),
+    )
+    assert "transparency_unsupported_by_pinned_model" in _conflict_codes(plan)
+    assert [route.model for route in plan.routes] == [NANO_BANANA_3]
+    assert plan.is_satisfiable
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        # A subject or a style, not a request for an alpha channel.
+        "a photo of a transparent glass bottle on a table",
+        "a picture of a layered cake",
+        "a flat vector illustration of a mountain",
+        "a photo of a street with no people in it",
+        "a portrait photo, no background clutter",
+        "a paper cut-out style illustration of a fox",
+        "a photo of a zombie starting to decompose",
+        "edit this photo: enlarge the logo and move it left",
+        "an upscaled look, crisp poster of a cat",
+        # "upscale" the adjective, and layers that are the subject's own.
+        "a photo of an upscale restaurant interior",
+        "a rustic diner and an upscale bistro side by side",
+        "a portrait of a woman with hair cut into layers",
+        "a parfait with separate layers of fruit and yogurt",
+    ],
+)
+def test_words_that_only_sound_like_a_nano_banana_3_task_plan_an_ordinary_image(
+    intent: str,
+) -> None:
+    plan = plan_generation(intent)
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+    assert len(plan.routes) == 5
+    assert all("background" not in route.params for route in plan.routes)
+    assert all(route.params["image_size"] != "8K" for route in plan.routes)
+    assert plan.workflow == ()
+
+
+def test_upscale_read_as_an_adjective_is_said() -> None:
+    plan = plan_generation("a photo of an upscale restaurant interior")
+    [note] = [note for note in plan.notes if "read as a description" in note]
+    assert "'upscale restaurant'" in note and "'upscale it'" in note
+
+
+@pytest.mark.parametrize(
+    ("intent", "tool"),
+    [
+        ("an upscale of this photo to 4K", "upscale_image"),
+        ("run an upscale to 4K on my render", "upscale_image"),
+        ("upscale 2x", "upscale_image"),
+        ("cut this photo into layers", "decompose_image"),
+        ("turn the photo into layers", "decompose_image"),
+        ("give me the poster in separate layers", "decompose_image"),
+    ],
+)
+def test_the_same_words_as_a_request_still_plan_the_task(
+    intent: str, tool: str
+) -> None:
+    plan = plan_generation(intent)
+    assert [route.tool for route in plan.routes] == [tool]
+    assert not any("read as a description" in note for note in plan.notes)
+
+
+# ---------------------------------------------------------------------------
+# Make a picture, then upscale it or split it
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("intent", "render_size", "target"),
+    [
+        # An 8K upscale needs a 2K-tier input.
+        ("generate a poster of a cat, then upscale it to 8K", "2K", "8K"),
+        ("a watercolor of a lighthouse and then upscale it to 4k", "1K", "4K"),
+        ("draw a fox, then upscale it", "1K", "2K"),
+        # "my dog" is the subject; the photo is new.
+        ("a photo of my dog, then upscale it to 4K", "1K", "4K"),
+    ],
+)
+def test_a_new_picture_then_an_upscale_is_planned_as_two_steps(
+    intent: str, render_size: str, target: str
+) -> None:
+    """upscale_image alone would have nothing to upscale: the picture has to
+    be made first, at a size the upscale takes."""
+    plan = plan_generation(intent)
+    assert plan.routes, "the render is planned"
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+    assert all(route.params["image_size"] == render_size for route in plan.routes)
+    render, upscale = plan.workflow
+    assert (render.order, render.tool) == (1, "generate_image")
+    assert render.params == plan.routes[0].params
+    assert "upscale" not in render.params["prompt"].lower()
+    assert (upscale.order, upscale.tool) == (2, "upscale_image")
+    assert upscale.params == {"image_size": target}
+    assert "image_uris" in upscale.rationale
+    assert any("in all" in note for note in plan.notes)
+    assert plan.is_satisfiable
+
+
+def test_a_two_step_upscale_to_a_size_the_render_could_reach_says_so() -> None:
+    plan = plan_generation("a watercolor of a lighthouse, then upscale it to 4k")
+    assert any("render at 4K in one call" in note for note in plan.notes)
+    eight = plan_generation("a watercolor of a lighthouse, then upscale it to 8k")
+    assert not any("in one call" in note for note in eight.notes)
+
+
+def test_a_new_picture_then_a_layer_split_is_planned_as_two_steps() -> None:
+    plan = plan_generation("a black and white logo of a fox, then split it into layers")
+    render, split = plan.workflow
+    assert render.tool == "generate_image"
+    assert render.params["prompt"] == "a black and white logo of a fox"
+    assert split.tool == "decompose_image"
+    assert "image_uri" in split.rationale
+
+
+def test_a_pin_applies_to_the_render_of_a_two_step_plan() -> None:
+    plan = plan_generation(
+        "a poster of a cat, then upscale it to 4K",
+        RoutingConstraints(pinned_model=PRO_IMAGE),
+    )
+    assert [route.model for route in plan.routes] == [PRO_IMAGE]
+    assert plan.workflow[0].params["model"] == PRO_IMAGE
+    assert plan.workflow[1].tool == "upscale_image"
+    assert "image_task_unsupported_by_pinned_model" not in _conflict_codes(plan)
+
+
+@pytest.mark.parametrize(
+    ("intent", "prompt", "task"),
+    [
+        # The comma divides, not the "and" inside the description.
+        ("a cat and a dog, upscale to 4K", "a cat and a dog", "upscale_image"),
+        (
+            "draw a cat then a dog, and upscale it",
+            "draw a cat then a dog",
+            "upscale_image",
+        ),
+        (
+            "a red, white and blue flag, then upscale it to 4K",
+            "a red, white and blue flag",
+            "upscale_image",
+        ),
+        ("A poster of a cat. Upscale it to 8K.", "A poster of a cat", "upscale_image"),
+        # The layers a split names are the task's, not the picture's.
+        (
+            "a poster of a cat, then separate the cat and the background into layers",
+            "a poster of a cat",
+            "decompose_image",
+        ),
+        (
+            "a cat on a sofa, separate the cat and its shadow into layers",
+            "a cat on a sofa",
+            "decompose_image",
+        ),
+        # A description with no article is still a picture to make.
+        (
+            "cyberpunk city skyline at night, then upscale it to 4K",
+            "cyberpunk city skyline at night",
+            "upscale_image",
+        ),
+        # A quotation stays in the prompt, joins and all.
+        (
+            "a poster that says 'cats and dogs' then upscale it",
+            "a poster that says 'cats and dogs'",
+            "upscale_image",
+        ),
+        # A mark that opens at a word's edge closes only at one: this one
+        # does not run on to the apostrophe in "Mike's" and hide the task.
+        (
+            "a rock 'n roll flyer, upscale it for Mike's party",
+            "a rock 'n roll flyer",
+            "upscale_image",
+        ),
+        # Sentences after the task's own go on describing the picture.
+        (
+            "Create a poster of a cat and upscale it to 4K. Use a watercolor "
+            "style and add the title MEOW.",
+            "Create a poster of a cat. Use a watercolor style and add the title MEOW.",
+            "upscale_image",
+        ),
+        # An order to make it, whatever article follows.
+        (
+            "create the logo for Acme and then upscale it to 4K",
+            "create the logo for Acme",
+            "upscale_image",
+        ),
+        (
+            "photo of a red fox in snow, then upscale to 4K",
+            "photo of a red fox in snow",
+            "upscale_image",
+        ),
+        # "the photo studio" is the scene, not a photo that exists.
+        (
+            "an illustration of the photo studio and then upscale it",
+            "an illustration of the photo studio",
+            "upscale_image",
+        ),
+        # "I need" asks for one; "I took" would say it exists.
+        (
+            "I need a poster of a cat, then upscale it to 4K",
+            "I need a poster of a cat",
+            "upscale_image",
+        ),
+        # Declined, then asked for: the word that led into the second
+        # thought is not part of the picture.
+        (
+            "a photo of a dog, don't upscale it. Actually, upscale it to 4K",
+            "a photo of a dog",
+            "upscale_image",
+        ),
+        # Layers named straight after the picture, with no join.
+        ("create a poster as layers", "create a poster", "decompose_image"),
+        ("a logo in editable layers", "a logo", "decompose_image"),
+        (
+            "a poster of a cat, bold title at the top as separate layers",
+            "a poster of a cat, bold title at the top",
+            "decompose_image",
+        ),
+    ],
+)
+def test_the_render_of_a_two_step_plan_keeps_the_whole_description(
+    intent: str, prompt: str, task: str
+) -> None:
+    """Cutting at an "and" or a comma inside the description would drop part
+    of the picture from the prompt without a word."""
+    plan = plan_generation(intent)
+    render, then = plan.workflow
+    assert render.tool == "generate_image"
+    assert render.params["prompt"] == prompt
+    assert then.tool == task
+    # The plan says which reading it took, and how to get the other.
+    assert any(
+        "Read as a picture still to be made" in note and "skip step 1" in note
+        for note in plan.notes
+    )
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "sharpen it and upscale it",
+        "crop and upscale",
+        "take the file I sent and upscale it to 4K",
+        # An apostrophe is not a quotation mark: read as one, the two here
+        # would close around "upscale" and hide it.
+        "my dog's photo, upscale it for my cat's album",
+        # A picture the caller says they have, however the clause opens.
+        "I have a render of my kitchen and I want to upscale it to 4K",
+        "A photo I took yesterday is too small and I want to upscale it to 4K",
+        "make the old family photo sharper and then upscale it",
+        "a photo of my dog that I recorded, upscale it to 4K",
+        # The task names its own object, and it is the caller's.
+        "draw a cat and upscale my photo",
+        # A clause that declines is not a picture to make. Nothing else in
+        # this one says the picture exists.
+        "Don't make a new one, just upscale it to 4K",
+        "Don't generate a new image, just upscale my photo to 4K",
+        # A remark about a picture is not a description of one.
+        "that looks great, now upscale it to 4K",
+        "this is blurry, upscale it to 4K",
+        "ok now upscale it to 8K",
+        "looks good. Upscale it.",
+        # The owner sits on the picture, apostrophe and all.
+        "my dog's photo, upscale it",
+        "the screenshot from yesterday, upscale it to 4K",
+        "a photo from my phone, upscale it to 4K",
+        "A scan from my phone: upscale it to 4K",
+        # A run of orders, with "upscale" the last of them.
+        "resize to 512 wide, then upscale it",
+        "upscale and sharpen this photo",
+        # After an article it is the job's name when a size or "pass" follows.
+        "run the upscale pass on my photo",
+        "do an upscale to 4K on this photo",
+        # A possessive's apostrophe opens no quotation, before or after its
+        # word: read as one, these would close around "upscale" and hide it.
+        "the dogs' photo, upscale it for the cats' album",
+    ],
+)
+def test_an_order_on_a_picture_already_made_stays_one_step(intent: str) -> None:
+    """Reading one of these as a new picture would plan a render nobody
+    asked to pay for."""
+    plan = plan_generation(intent)
+    [route] = plan.routes
+    assert route.tool == "upscale_image"
+    assert plan.workflow == ()
+    # The plan says which reading it took, and how to get the other.
+    assert any(
+        "Read as work on an image that exists" in caveat
+        and "call generate_image first" in caveat
+        for caveat in route.caveats
+    )
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "split this poster into layers",
+        "separate the cat and its shadow into layers",
+        "cut it into layers",
+        "I want it separated into layers",
+        # A picture pointed at, with words between it and "into layers".
+        "cut the photo I took yesterday into layers",
+        "slice this photo of my dog into layers",
+        "put the poster above into layers",
+        "make this image of a red car into layers",
+        "cut the attached png into layers",
+        # The making verb alone makes nothing.
+        "generate editable layers from this photo",
+        "create separate layers from this image",
+        "here is my logo, split it into layers",
+    ],
+)
+def test_a_layer_split_of_a_picture_already_made_stays_one_step(intent: str) -> None:
+    """Falling through to generate_image would bill a render of the order's
+    own words; planning a render first would bill one nobody asked for."""
+    plan = plan_generation(intent)
+    [route] = plan.routes
+    assert route.tool == "decompose_image"
+    assert plan.workflow == ()
+    assert any(
+        "Read as work on an image that exists" in caveat for caveat in route.caveats
+    )
+
+
+# Descriptions that hold what a split could cut at or take off: "and" and
+# commas inside them, closing words that also lead into orders ("NOW",
+# "Next", "Please", "Then"), task words used of the subject, quotations, and
+# a character that grows when lowered.
+_PICTURES = (
+    "a cat",
+    "a cat and a dog",
+    "a black and white logo",
+    "a red and gold logo",
+    "a poster with a cat, a moon and stars",
+    "a poster of a broken heart",
+    "a product photo of a sneaker, isolated on white",
+    "a sign that says SALE ENDS NOW",
+    "a poster titled Then and Now",
+    "a card that says Yes Please",
+    "a poster for the film What Happens Next",
+    "a poster for the band And Then There Were None",
+    "A poster for \u0130stanbul and \u0130zmir",
+    "a poster of a cat, bold title",
+    "a red car, blue sky, palm trees",
+    "an illustration of the photo studio",
+    "a logo with a drop shadow",
+    "a poster with no text",
+    "a photo of my dog",
+    "a poster with the text 'UPSCALE AND CONQUER'",
+    'a sign that says "split into layers"',
+    "a watercolor of a turned wooden bowl",
+    "a poster of a split-level house",
+    "create the logo for Acme",
+    "draw three cats, two dogs and a bird",
+    "an 8K wallpaper of mountains",
+    "a dragon, 8k, ultra detailed",
+    "a rock 'n' roll poster",
+    "a poster that says WOW!",
+    "a cake sliced into layers",
+    "an upscale restaurant interior",
+    "a hotel lobby that feels modern and upscale",
+    "cyberpunk skyline at night",
+)
+_JOINS = (
+    ", then ",
+    " and then ",
+    ". Then ",
+    ". After that, ",
+    "; afterwards, ",
+    ", ",
+    ". ",
+    ", and after that, ",
+    ", and then please ",
+    ". Now ",
+    ". Finally, ",
+    " then ",
+    " and ",
+    ". Next, ",
+    ", and ",
+    ". Please ",
+    " (then ",
+    " \u2014 ",
+)
+_TASKS = (
+    ("upscale it to 4K", "upscale_image"),
+    ("upscale it", "upscale_image"),
+    ("upscale to 8K", "upscale_image"),
+    ("increase the resolution", "upscale_image"),
+    ("upscale the result to 4K", "upscale_image"),
+    ("split it into layers", "decompose_image"),
+    ("cut it into layers", "decompose_image"),
+    ("separate it into layers", "decompose_image"),
+    ("break it into layers", "decompose_image"),
+)
+
+
+def test_the_render_prompt_is_the_description_whatever_joins_it_to_the_task() -> None:
+    """The prompt is everything before the task, less the join that leads
+    into it. Nothing inside the description is a place to cut, so no "and",
+    comma or closing word of it can be dropped on the way: checked over
+    every pairing of picture, join and task, where single examples had let
+    "a black and white logo as layers" render "a black" and "a sign that
+    says SALE ENDS NOW, then upscale it" lose its last word."""
+    wrong = []
+    for picture, join, (task, tool) in itertools.product(_PICTURES, _JOINS, _TASKS):
+        plan = plan_generation(picture + join + task)
+        steps = [(step.tool, step.params.get("prompt")) for step in plan.workflow]
+        if steps != [("generate_image", picture), (tool, None)]:
+            wrong.append((picture + join + task, steps))
+    assert wrong == []
+
+
+@pytest.mark.parametrize(
+    ("intent", "prompt"),
+    [
+        # Layers named straight after the picture: the word that connects
+        # them goes, and nothing else.
+        ("a black and white logo as layers", "a black and white logo"),
+        ("a red and gold logo in editable layers", "a red and gold logo"),
+        (
+            "a poster with a cat, a moon and stars as layers",
+            "a poster with a cat, a moon and stars",
+        ),
+        (
+            "a red car, blue sky, palm trees as separate layers",
+            "a red car, blue sky, palm trees",
+        ),
+        ("a logo with a drop shadow as layers", "a logo with a drop shadow"),
+        ("a poster with no text as layers", "a poster with no text"),
+        ("CREATE A POSTER WITH EDITABLE LAYERS", "CREATE A POSTER"),
+        # Words that hand the result over are no part of the picture.
+        ("a poster of a cat, and give me the result as layers", "a poster of a cat"),
+        # A participle in the description is not the verb of the split.
+        (
+            "a product photo of a sneaker, isolated on white, then put it into layers",
+            "a product photo of a sneaker, isolated on white",
+        ),
+    ],
+)
+def test_a_layer_split_named_after_the_picture_keeps_the_whole_description(
+    intent: str, prompt: str
+) -> None:
+    render, split = plan_generation(intent).workflow
+    assert (render.tool, render.params["prompt"]) == ("generate_image", prompt)
+    assert split.tool == "decompose_image"
+
+
+def test_sentences_after_the_task_are_kept_one_by_one() -> None:
+    """A sentence that goes on describing the picture is in the prompt even
+    when a later one asks for more work, and a character that grows when
+    lowered does not shift where the sentences are cut."""
+    plan = plan_generation(
+        "a poster of a cat, then upscale it to 4K. Use watercolor style. "
+        "Then split it into layers."
+    )
+    assert (
+        plan.workflow[0].params["prompt"] == "a poster of a cat. Use watercolor style."
+    )
+    assert any("also mentions splitting an image" in note for note in plan.notes)
+
+    turkish = plan_generation(
+        "A poster for \u0130stanbul and \u0130zmir, then upscale it. Resolution matters."
+    )
+    assert turkish.workflow[0].params["prompt"] == (
+        "A poster for \u0130stanbul and \u0130zmir. Resolution matters."
+    )
+
+
+_DECLINES = (
+    ", don't upscale it",
+    ", don\u2019t upscale it",
+    ", don't upscale the image",
+    ", don't upscale",
+    ", no need to upscale it",
+    ". Do not upscale it.",
+    ", don't bother upscaling",
+    ", don't increase the resolution",
+    ", no upscale needed",
+    ", never upscale it",
+    " without upscaling",
+    ", don't split it into layers",
+    ", no need to split it into layers",
+    ", please do not separate it into layers",
+    ", not as layers",
+    ", I don't need it as layers",
+)
+
+
+def test_a_task_the_brief_declines_is_not_planned() -> None:
+    """ "a poster of a cat, don't split it into layers" planned the split as a
+    paid second step, with a note that only said a picture was read."""
+    wrong = []
+    for picture, decline in itertools.product(_PICTURES[:8], _DECLINES):
+        plan = plan_generation(picture + decline)
+        tools = {route.tool for route in plan.routes} | {s.tool for s in plan.workflow}
+        said = any("declines it" in note for note in plan.notes)
+        if tools != {"generate_image"} or not said:
+            wrong.append((picture + decline, sorted(tools), said))
+    assert wrong == []
+
+
+@pytest.mark.parametrize(
+    ("intent", "quoted"),
+    [
+        ("an upscale restaurant at dusk", "'upscale restaurant'"),
+        ("an upscale and modern hotel", "'upscale and'"),
+        ("a hotel lobby that feels modern and upscale", "'upscale'"),
+        ("a street that looks very upscale", "'upscale'"),
+        ("a restaurant twice as upscale as its neighbor", "'upscale as'"),
+        ("a photo of an upscale 5-star hotel lobby", "'upscale 5-star'"),
+        # What follows could be an order's object, but an article or a word
+        # of degree before it makes it the adjective.
+        ("an upscale photo studio in Paris", "'upscale photo'"),
+        ("a hotel so upscale that guests whisper", "'upscale that'"),
+        ("a street that looks very upscale at night", "'upscale at'"),
+        ("a portrait of a woman with hair cut into layers", "'into layers'"),
+        ("a cake sliced into layers, studio lighting", "'into layers'"),
+        ("a turned wooden bowl cut into layers", "'into layers'"),
+        # A verb of the split in an earlier clause is a word of the picture.
+        (
+            "a poster of a split-level house, then put the whole thing into layers",
+            "'into layers'",
+        ),
+        ("a parfait with separate layers of fruit and yogurt", "'separate layers'"),
+        ("a wedding cake with five separate layers", "'separate layers'"),
+    ],
+)
+def test_a_task_word_that_describes_the_subject_plans_a_picture_and_says_so(
+    intent: str, quoted: str
+) -> None:
+    plan = plan_generation(intent)
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+    assert plan.workflow == ()
+    assert all(route.params["prompt"] == intent for route in plan.routes)
+    [note] = [note for note in plan.notes if "is read as" in note]
+    assert quoted in note
+
+
+def test_no_task_word_is_passed_over_without_a_word() -> None:
+    """Whatever the wording, a brief that names an upscale, layers or an SVG
+    either gets that tool or a note on how the words were read. Layers named
+    beside an SVG are the SVG's own."""
+    words = (
+        "a an the cat poster photo my this upscale it to 4k then and don't no "
+        "split cut , . restaurant of with create that looks great hair modern "
+        "very svg five"
+    ).split() + ["into layers", "as layers", "separate layers"]
+    named = (
+        ("upscale_image", ("upscale",), "upscal"),
+        ("decompose_image", ("into layers", "as layers", "separate layers"), "layer"),
+        ("generate_svg", ("svg",), "svg"),
+    )
+    rng = random.Random(3)
+    silent = []
+    for _ in range(4000):
+        intent = " ".join(rng.choice(words) for _ in range(rng.randint(2, 10)))
+        plan = plan_generation(intent, RoutingConstraints(media_kind="image"))
+        tools = {route.tool for route in plan.routes[:1]}
+        tools |= {step.tool for step in plan.workflow}
+        notes = " ".join(plan.notes).lower()
+        # What is left to plan: a declined upscale's clause is taken out of
+        # the brief, with a note of its own.
+        left = plan.request.intent
+        for tool, terms, trace in named:
+            if tool == "decompose_image" and "generate_svg" in tools:
+                continue
+            if any(term in left for term in terms) and tool not in tools:
+                if trace not in notes:
+                    silent.append((intent, tool))
+    assert silent == []
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "a poster with the text 'UPSCALE AND CONQUER'",
+        'a poster that says "SVG"',
+        # An apostrophe inside the quoted words does not close them.
+        "a sign that says 'don't split into layers'",
+        "a poster with the text 'it's upscale, darling'",
+        "a card that says 'Mom's svg files'",
+        "a banner reading \u2018don\u2019t upscale it\u2019",
+        "a mug printed with “split into layers”",
+        "a sign reading 'transparent background' on a brick wall",
+    ],
+)
+def test_quoted_text_is_what_the_picture_says_not_a_task(intent: str) -> None:
+    plan = plan_generation(intent)
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+    assert all("background" not in route.params for route in plan.routes)
+    assert all(route.params["prompt"] == intent for route in plan.routes)
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "a poster of a cat, then upscale it. actually don't upscale it",
+        "a poster of a cat, then upscale it to 8K, but don't upscale it",
+    ],
+)
+def test_an_image_upscale_asked_for_then_declined_is_not_planned(intent: str) -> None:
+    """The last word on upscaling decides, as it does for a video, and the
+    size the retracted clause named goes with it."""
+    plan = plan_generation(intent)
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+    assert all(route.params["prompt"] == "a poster of a cat" for route in plan.routes)
+    assert all(route.params["image_size"] == "1K" for route in plan.routes)
+    assert plan.workflow == ()
+    assert any("No upscale step is planned" in note for note in plan.notes)
+
+
+def test_a_second_image_task_the_plan_leaves_out_is_said() -> None:
+    plan = plan_generation(
+        "an image of a cat, then upscale it to 8K, then split it into layers"
+    )
+    assert [step.tool for step in plan.workflow] == ["generate_image", "upscale_image"]
+    [note] = [note for note in plan.notes if "also mentions" in note]
+    assert "splitting an image into layers" in note
+    assert "covers upscaling an existing image only" in note
+
+
+def test_a_task_named_in_the_clause_that_makes_the_picture_comes_first() -> None:
+    """ "create a poster as layers" is itself a picture and then a split. The
+    plan is that pair, and the note names the upscale as the one left out,
+    not the other way about."""
+    plan = plan_generation("create a poster as layers and then upscale it to 4K")
+    render, split = plan.workflow
+    assert (render.tool, render.params["prompt"]) == (
+        "generate_image",
+        "create a poster",
+    )
+    assert split.tool == "decompose_image"
+    [note] = [note for note in plan.notes if "also mentions" in note]
+    assert "covers splitting an image into layers only" in note
+    assert "upscaling an existing image ('upscale')" in note
+
+
+@pytest.mark.parametrize(
+    ("intent", "said"),
+    [
+        (
+            "a sticker of a fox, then upscale it to 4K with a transparent background",
+            '"with a transparent background"',
+        ),
+        (
+            "create a banner and then split it into layers: a red car and a palm tree",
+            '"a red car and a palm tree"',
+        ),
+        # Words that also set a parameter of step 1 (here its aspect ratio)
+        # are still not in its prompt, which is all the note claims.
+        (
+            "a poster of a cat, then upscale it to 4K in a vertical format",
+            '"a vertical format"',
+        ),
+        # The task's own object and size are not worth a note.
+        ("a sticker of a fox, then upscale it to 4K for print", None),
+        # Nor is a second task: the note on tasks left out speaks for it.
+        ("an image of a cat, then upscale it to 8K, then split it into layers", None),
+        ("a poster of a cat, then upscale it to 4K and split it into layers", None),
+    ],
+)
+def test_words_after_the_task_that_are_not_in_the_prompt_are_said(
+    intent: str, said: str | None
+) -> None:
+    plan = plan_generation(intent)
+    notes = [note for note in plan.notes if "not in step 1's prompt" in note]
+    if said is None:
+        assert notes == []
+    else:
+        [note] = notes
+        assert said in note
+    # "in neither step's parameters" was untrue of words that set one.
+    assert not any("neither step" in note for note in plan.notes)
+
+
+def test_the_upscale_size_of_a_two_step_plan_is_the_task_clauses_own() -> None:
+    """An "8k" among the picture's quality tags is not the upscale's target,
+    which would quote a 2K render and an 8K upscale for a brief that named
+    no size."""
+    plan = plan_generation(
+        "a portrait of a knight, ultra detailed, 8k, photorealistic, then upscale it"
+    )
+    render, upscale = plan.workflow
+    assert render.params["image_size"] == "1K"
+    assert upscale.params == {"image_size": "2K"}
+    named = plan_generation("a 4K image of a cat, then upscale it to 8K")
+    assert named.workflow[1].params == {"image_size": "8K"}
+
+
+def test_the_one_call_note_is_left_out_when_the_render_model_cannot_do_it() -> None:
+    plan = plan_generation(
+        "a picture of a cat, then upscale it to 4K",
+        RoutingConstraints(budget="cheap"),
+    )
+    assert plan.workflow[0].params["model"] == LITE_IMAGE
+    assert not any("in one call" in note for note in plan.notes)
+
+
+def test_several_renders_and_one_upscale_are_not_summed() -> None:
+    """Step 2's quote is for one image; adding it to four renders gave a
+    total for a job nobody described."""
+    plan = plan_generation(
+        "a poster of a cat, then upscale it to 4K", RoutingConstraints(num_images=4)
+    )
+    assert not any("in all" in note for note in plan.notes)
+    [note] = [note for note in plan.notes if "for each image upscaled" in note]
+    assert "4 images" in note
+
+
+def test_what_the_second_step_would_warn_of_is_carried_into_the_notes() -> None:
+    upscale = plan_generation(
+        "a poster of a cat, then upscale it", RoutingConstraints(image_size="1K")
+    )
+    assert any(
+        note.startswith("Step 2 (upscale_image): image_size=1K is not a size")
+        for note in upscale.notes
+    )
+    layers = plan_generation("a logo of a fox, then split it into layers")
+    assert any(
+        note.startswith("Step 2 (decompose_image): Every layer bills as an image")
+        for note in layers.notes
+    )
+
+
+def test_a_storyboard_is_not_handed_to_an_upscale_as_one_image() -> None:
+    """The workflow's first step must be the plan's best route."""
+    plan = plan_generation(
+        "create a storyboard with captions for a 6 shot ad and then upscale it to 4K"
+    )
+    assert plan.routes[0].tool == "generate_storyboard"
+    assert not any(step.tool == "upscale_image" for step in plan.workflow)
+    assert any("No upscale_image step is planned" in note for note in plan.notes)
+
+
+def test_a_storyboard_brief_with_two_tasks_names_both_in_one_note() -> None:
+    """It said no upscale step was planned and, in the next note, that the
+    plan covered the upscale only."""
+    plan = plan_generation(
+        "create a storyboard with captions for a 6 shot ad and then upscale it "
+        "to 4K, then split it into layers"
+    )
+    assert plan.routes[0].tool == "generate_storyboard"
+    [note] = [note for note in plan.notes if "step is planned" in note]
+    assert "No upscale_image or decompose_image step is planned" in note
+    assert "their own calls" in note
+    assert not any("This plan covers" in note for note in plan.notes)
+
+
+def test_a_task_that_goes_with_a_retracted_upscale_is_still_named() -> None:
+    plan = plan_generation(
+        "a poster of a cat, then upscale it and split it into layers. "
+        "actually don't upscale it"
+    )
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+    assert plan.workflow == ()
+    assert any("No decompose_image step is planned" in note for note in plan.notes)
+    assert any("No upscale step is planned" in note for note in plan.notes)
+
+
+def test_an_upscale_asked_for_and_declined_with_nothing_else_to_plan_says_so() -> None:
+    """There is no picture to fall back to, so the plan keeps the upscale the
+    brief asks for first and says the brief also declines one."""
+    plan = plan_generation("upscale my photo to 4K. Actually don't upscale it.")
+    [route] = plan.routes
+    assert route.tool == "upscale_image"
+    assert any("also declines one" in note for note in plan.notes)
+    assert not any("No upscale step is planned" in note for note in plan.notes)
+
+
+def test_a_pin_that_cannot_render_the_size_an_8k_upscale_needs_is_explained() -> None:
+    """The conflict says to ask for a size the pinned model renders, but the
+    2K is the plan's own, set because an 8K upscale needs it."""
+    plan = plan_generation(
+        "a cat and a dog. upscale to 8k", RoutingConstraints(pinned_model=LITE_IMAGE)
+    )
+    assert "image_size_unsupported_by_pinned_model" in _conflict_codes(plan)
+    [note] = [note for note in plan.notes if "To keep the pin" in note]
+    assert "an 8K upscale needs a 2K-tier input" in note and LITE_IMAGE in note
+    kept = plan_generation(
+        "a cat and a dog. upscale to 4k", RoutingConstraints(pinned_model=LITE_IMAGE)
+    )
+    assert not any("To keep the pin" in note for note in kept.notes)
+
+
+@pytest.mark.parametrize(
+    ("intent", "size"),
+    [
+        ("a poster of a cat, then upscale it to 4K, not 8K", "4K"),
+        ("a poster of a cat, then upscale it to 4K instead of 8K", "4K"),
+        ("upscale this photo, not to 2K but to 8K", "8K"),
+        ("upscale this 2K photo to 8K", "8K"),
+    ],
+)
+def test_a_size_named_to_rule_it_out_is_not_the_upscale_target(
+    intent: str, size: str
+) -> None:
+    plan = plan_generation(intent)
+    step = plan.workflow[-1] if plan.workflow else plan.routes[0]
+    assert (step.tool, step.params["image_size"]) == ("upscale_image", size)
+
+
+@pytest.mark.parametrize(
+    ("intent", "constraints"),
+    [
+        ("a photo of a cat in 8K, then split it into layers", None),
+        ("a logo in editable layers", RoutingConstraints(image_size="8K")),
+    ],
+)
+def test_a_picture_to_split_into_8k_layers_is_rendered_at_4k(
+    intent: str, constraints: RoutingConstraints | None
+) -> None:
+    """An 8K render is over the pixel limit for an input, so decompose_image
+    would refuse what step 1 had billed $0.34 for."""
+    plan = plan_generation(intent, constraints)
+    render, split = plan.workflow
+    assert render.params["image_size"] == "4K"
+    assert split.params["image_size"] == "8K"
+    [note] = [note for note in plan.notes if "Step 1 renders at 4K, not 8K" in note]
+    assert "larger than decompose_image takes" in note
+    # Up to 4K the picture is made at the size asked for.
+    four = plan_generation("a 4K photo of a cat, then split it into layers")
+    assert [step.params.get("image_size") for step in four.workflow] == ["4K", "4K"]
+    assert not any("Step 1 renders at" in note for note in four.notes)
+
+
+def test_layers_named_beside_an_svg_are_not_a_second_task() -> None:
+    plan = plan_generation("a layered svg of a fox in separate layers")
+    assert [route.tool for route in plan.routes] == ["generate_svg"]
+    assert not any("also mentions" in note for note in plan.notes)
+
+
+@pytest.mark.parametrize(
+    ("intent", "constraints", "said"),
+    [
+        ("ultra detailed photo of a cat, 8k, photorealistic", None, True),
+        ("an 8k wallpaper of mountains", None, False),
+        # The caller set the size, so there is nothing to explain.
+        (
+            "ultra detailed photo of a cat, 8k, photorealistic",
+            RoutingConstraints(image_size="1K"),
+            False,
+        ),
+        ("a cinematic video of a cat, 8k", None, False),
+        ("a photo of a cat", None, False),
+        # A storyboard has its own size, and the note does not give it one.
+        ("a storyboard for a 6 shot ad, 8k, ultra detailed", None, True),
+    ],
+)
+def test_8k_read_as_a_quality_tag_is_said(
+    intent: str, constraints: RoutingConstraints | None, said: bool
+) -> None:
+    plan = plan_generation(intent, constraints)
+    notes = [note for note in plan.notes if "quality tag" in note]
+    assert bool(notes) == said
+    if said and plan.routes[0].tool != "generate_image":
+        assert "planned at" not in notes[0] and plan.routes[0].tool in notes[0]
+
+
+@pytest.mark.parametrize(
+    ("intent", "constraints", "words"),
+    [
+        ("an 8k wallpaper of mountains", None, "'an 8k'"),
+        ("a mountain landscape in 8K", None, "'in 8k'"),
+        ("a photo of a cat in 8K, then split it into layers", None, "'in 8k'"),
+        # The caller set it, or the 8K is an upscale's own target.
+        ("a mountain landscape", RoutingConstraints(image_size="8K"), None),
+        ("a poster of a cat, then upscale it to 8K", None, None),
+        ("upscale this photo to 8K", None, None),
+    ],
+)
+def test_8k_read_from_the_wording_as_a_size_is_said(
+    intent: str, constraints: RoutingConstraints | None, words: str | None
+) -> None:
+    """8K costs ten times a 1K render, so a plan that takes it from the
+    wording says which words, and how to plan another size."""
+    plan = plan_generation(intent, constraints)
+    notes = [note for note in plan.notes if "8K is read from the brief" in note]
+    if words is None:
+        assert notes == []
+    else:
+        [note] = notes
+        assert words in note and "set image_size" in note
+
+
+@pytest.mark.parametrize(
+    ("intent", "image_size", "planned"),
+    [
+        # The caller's size beats the one the brief names.
+        ("upscale my 2k photo", "8K", "8K"),
+        ("upscale this photo to 2k", "4K", "4K"),
+        # A size no upscale targets falls back to the brief, with a caveat.
+        ("upscale my photo to 4k", "1K", "4K"),
+    ],
+)
+def test_an_explicit_image_size_sets_the_upscale_target(
+    intent: str, image_size: str, planned: str
+) -> None:
+    plan = plan_generation(
+        intent,
+        RoutingConstraints(image_size=image_size),  # type: ignore[arg-type]
+    )
+    [route] = plan.routes
+    assert route.params == {"image_size": planned}
+    noted = any("not a size an upscale targets" in c for c in route.caveats)
+    assert noted == (image_size == "1K")
+
+
+@pytest.mark.parametrize(
+    ("intent", "size"),
+    [
+        ("an 8k wallpaper of mountains", "8K"),
+        ("a mountain landscape in 8K", "8K"),
+        ("a city skyline rendered at 8k", "8K"),
+        ("ultra detailed photo of a cat, 8k, photorealistic", "2K"),
+        ("a cat, 8k uhd, masterpiece", "2K"),
+        # One of a run of tags, whatever word follows it.
+        ("a dragon, 8k resolution, sharp focus, masterpiece", "2K"),
+        ("a dragon, 8k render, octane, unreal engine", "2K"),
+        ("a street scene shot on an 8k camera", "2K"),
+        # A device that records at 8K, however many words name it, and how
+        # a photo was taken.
+        ("a portrait of a queen, shot on an 8K RED camera, bokeh", "2K"),
+        ("an 8k Sony camera on a tripod", "2K"),
+        ("an 8K smart TV in a living room", "2K"),
+        ("an 8K OLED television on a wall", "2K"),
+        ("a portrait, shot in 8K, bokeh", "2K"),
+        ("an 8K drone photo of a coastline", "2K"),
+        ("an 8k masterpiece", "2K"),
+        ("an 8k ultra-wide print of a forest", "8K"),
+        # Text the picture shows is not a size to render at. (It still
+        # counts as a quality tag: only task words are read past quotes.)
+        ("a poster that says 'now in 8K'", "2K"),
+        # The size of the thing asked for.
+        ("an 8K photograph of a lion", "8K"),
+        ("an 8k desktop wallpaper", "8K"),
+        ("a dragon in 8k resolution", "8K"),
+        ("8k wallpaper of mountains", "8K"),
+    ],
+)
+def test_8k_is_planned_only_when_it_is_asked_for_as_a_size(
+    intent: str, size: str
+) -> None:
+    plan = plan_generation(intent)
+    assert plan.request.image_size == size
+
+
+@pytest.mark.parametrize(
+    ("intent", "tool", "params"),
+    [
+        ("upscale this photo to 8K", "upscale_image", {"image_size": "8K"}),
+        ("upscale my 2k render to 4k", "upscale_image", {"image_size": "4K"}),
+        ("upscale this image", "upscale_image", {"image_size": "2K"}),
+        (
+            "increase the resolution of this picture",
+            "upscale_image",
+            {"image_size": "2K"},
+        ),
+        ("split this poster into layers", "decompose_image", {}),
+        ("decompose this product photo into layers", "decompose_image", {}),
+        # A picture named as already made is worked on, not made again.
+        ("take my photo and upscale it to 4K", "upscale_image", {"image_size": "4K"}),
+        (
+            "crop the photo, then upscale it to 4K",
+            "upscale_image",
+            {"image_size": "4K"},
+        ),
+        (
+            "an svg logo for a jazz festival",
+            "generate_svg",
+            {"prompt": "an svg logo for a jazz festival"},
+        ),
+        (
+            "a 16:9 banner as an editable vector file",
+            "generate_svg",
+            {
+                "prompt": "a 16:9 banner as an editable vector file",
+                "aspect_ratio": "16:9",
+            },
+        ),
+        # A layered SVG is an SVG, not a layer decomposition.
+        ("a poster as an svg with separate layers", "generate_svg", None),
+    ],
+)
+def test_an_upscale_a_layer_split_and_an_svg_each_plan_their_own_tool(
+    intent: str, tool: str, params: dict[str, Any] | None
+) -> None:
+    plan = plan_generation(intent)
+    [route] = plan.routes
+    assert (route.tool, route.model) == (tool, NANO_BANANA_3)
+    if params is not None:
+        assert route.params == params
+    assert {r.model for r in plan.rejected} == OTHER_IMAGE_MODELS
+    assert all(r.tool == tool and NANO_BANANA_3 in r.reason for r in plan.rejected)
+    assert plan.is_satisfiable
+
+
+def test_image_task_quotes_match_what_the_tools_dry_runs_quote() -> None:
+    """Planner and tool price the same call: an upscale at the size asked
+    for plus the input image it is sent, a decomposition at decompose_image's
+    default four layers, and an SVG at its floor (the preview is free), each
+    with a caveat saying what the figure covers."""
+    from src.pricing import estimate_image_cost, estimate_svg_cost
+
+    def price(size: str, n: int = 1, inputs: int = 0) -> float:
+        estimate = estimate_image_cost(NANO_BANANA_3, size, n, reference_images=inputs)
+        assert estimate is not None
+        return estimate.usd
+
+    upscale = plan_generation("upscale this photo to 8K").routes[0]
+    assert upscale.cost is not None and upscale.cost.usd == price("8K", inputs=1)
+    assert upscale.cost.usd == pytest.approx(0.3402 + 0.00168)
+    assert any("2K-tier input" in caveat for caveat in upscale.caveats)
+
+    layers = plan_generation("split this poster into layers").routes[0]
+    assert layers.cost is not None and layers.cost.usd == price("1K", 4)
+    assert any("Every layer bills as an image" in caveat for caveat in layers.caveats)
+
+    svg = plan_generation("an svg logo").routes[0]
+    floor = estimate_svg_cost(NANO_BANANA_3, None)
+    assert floor is not None and svg.cost is not None
+    assert svg.cost.usd == floor.usd == 0.0
+    assert svg.cost.breakdown["usd_per_raster_layer"] == pytest.approx(0.0504)
+    assert "image_size" not in svg.params
+    assert any("preview is free" in c and "floor" in c for c in svg.caveats)
+
+
+def test_a_pin_that_cannot_do_an_image_task_is_a_conflict() -> None:
+    plan = plan_generation(
+        "upscale this photo to 4K", RoutingConstraints(pinned_model=PRO_IMAGE)
+    )
+    assert "image_task_unsupported_by_pinned_model" in _conflict_codes(plan)
+    assert [(r.tool, r.model) for r in plan.routes] == [
+        ("upscale_image", NANO_BANANA_3)
+    ]
+
+
+def test_a_declined_image_task_is_not_planned() -> None:
+    """The matcher honours a negation, as it does for every other keyword."""
+    plan = plan_generation("a logo for a jazz festival, no svg")
+    assert {route.tool for route in plan.routes} == {"generate_image"}
+
+
+def test_8k_named_in_a_brief_is_planned_at_8k_on_the_one_model_that_renders_it() -> (
+    None
+):
+    plan = plan_generation("an 8k wallpaper of mountains")
+    [route] = plan.routes
+    assert (route.model, route.params["image_size"]) == (NANO_BANANA_3, "8K")
+    assert route.cost is not None and route.cost.usd == pytest.approx(0.3402)
+    assert {r.model for r in plan.rejected} == OTHER_IMAGE_MODELS
+    # An explicit size still wins over the text.
+    explicit = plan_generation(
+        "an 8k wallpaper of mountains", RoutingConstraints(image_size="2K")
+    )
+    assert explicit.routes[0].params["image_size"] == "2K"
 
 
 @pytest.mark.parametrize("image_size", ["2K", "4K"])
@@ -464,7 +1591,7 @@ def test_pinned_retired_image_model_plans_against_its_replacement() -> None:
         "a picture of a cat", RoutingConstraints(pinned_model="imagen-4.0-generate-001")
     )
     assert "pinned_model_not_routable" not in _conflict_codes(plan)
-    assert [route.model for route in plan.routes] == ["gemini-3.1-flash-image"]
+    assert [route.model for route in plan.routes] == [NANO_BANANA_3]
     assert any("superseded" in note for note in plan.notes)
 
 
@@ -498,8 +1625,10 @@ def test_a_pin_that_trips_a_rule_still_offers_alternatives() -> None:
     )
     assert "image_size_unsupported_by_pinned_model" in _conflict_codes(plan)
     assert [route.model for route in plan.routes] == [
-        "gemini-3.1-flash-image",
+        NANO_BANANA_3,
+        NANO_BANANA_2_1,
         "gemini-3-pro-image",
+        FLASH,
     ]
 
 
@@ -540,7 +1669,7 @@ def test_capability_outranks_budget_for_a_text_brief() -> None:
     recommended = plan.recommended
     assert recommended is not None
     assert recommended.model == PRO_IMAGE
-    assert _leads_by_a_margin(plan, PRO_IMAGE, FLASH)
+    assert _leads_by_a_margin(plan, PRO_IMAGE, NANO_BANANA_3)
 
 
 def test_image_params_are_ready_to_use() -> None:
@@ -551,7 +1680,7 @@ def test_image_params_are_ready_to_use() -> None:
     assert recommended is not None
     assert recommended.params == {
         "prompt": "a 4k picture of a cat",
-        "model": FLASH,
+        "model": NANO_BANANA_3,
         "image_size": "4K",
         "aspect_ratio": "16:9",
     }
@@ -1126,7 +2255,7 @@ def test_empty_intent_is_rejected(intent: str) -> None:
         ({"budget": "free"}, "budget"),
         ({"backend": "azure"}, "backend"),
         ({"media_kind": "audio"}, "media_kind"),
-        ({"image_size": "8K"}, "image_size"),
+        ({"image_size": "16K"}, "image_size"),
         ({"resolution": "480p"}, "resolution"),
         ({"num_beats": -1}, "num_beats"),
         ({"duration_seconds": 0}, "duration_seconds"),
@@ -1351,10 +2480,28 @@ def test_a_text_demand_beats_a_cheap_budget_by_a_real_margin() -> None:
     assert recommended.model == PRO_IMAGE
 
     scores = [route.score for route in plan.routes]
-    # A strict descent: no two candidates may be separated by the tie-break.
+    # A strict descent at the top: the winner may not be separated from the
+    # runner-up by the tie-break. Below it, Nano Banana 3 and 2.1 are priced
+    # alike and score alike wherever fidelity is not scored; that pair, and
+    # only that pair, is ordered by fidelity.
     assert scores == sorted(scores, reverse=True)
-    assert len(set(scores)) == len(scores)
-    assert _leads_by_a_margin(plan, PRO_IMAGE, FLASH)
+    assert scores[0] > scores[1]
+    by_model = {route.model: route.score for route in plan.routes}
+    tied = by_model.pop(NANO_BANANA_2_1)
+    assert tied == by_model[NANO_BANANA_3]
+    assert len(set(by_model.values())) == len(by_model)
+    assert _leads_by_a_margin(plan, PRO_IMAGE, NANO_BANANA_3)
+
+
+@pytest.mark.parametrize("budget", ["cheap", "balanced", "best"])
+def test_nano_banana_3_always_ranks_above_its_predecessor(budget: str) -> None:
+    """Same price through 4K, so the newer model is never the second choice."""
+    plan = plan_generation(
+        "a picture of a cat",
+        RoutingConstraints(budget=budget),  # type: ignore[arg-type]
+    )
+    order = [route.model for route in plan.routes]
+    assert order.index(NANO_BANANA_3) < order.index(NANO_BANANA_2_1)
 
 
 def test_a_size_demand_every_survivor_meets_still_resolves_on_budget() -> None:
@@ -1366,7 +2513,7 @@ def test_a_size_demand_every_survivor_meets_still_resolves_on_budget() -> None:
     recommended = plan.recommended
     assert recommended is not None
     assert recommended.model == DEFAULT_IMAGE_MODEL
-    assert _leads_by_a_margin(plan, FLASH, PRO_IMAGE)
+    assert _leads_by_a_margin(plan, NANO_BANANA_3, PRO_IMAGE)
     # The size is still the reason the plan exists, so it stays in the prose.
     assert "4K output" in recommended.rationale
 
@@ -3527,3 +4674,121 @@ def test_the_source_limit_allows_the_tools_one_frame(
     plan = plan_generation(intent, _recorded(backend, seconds))
     routes = [r for r in plan.routes if r.tool == tool]
     assert bool(routes) is planned, (plan.routes, plan.conflicts)
+
+
+# ---------------------------------------------------------------------------
+# What a third review found in the planner
+# ---------------------------------------------------------------------------
+
+
+def test_quoted_lettering_does_not_decide_the_media_kind() -> None:
+    """'the word "video"' is what the icon says: it was planned as a Veo clip."""
+    plan = plan_generation('Create an SVG icon with the word "video"')
+    assert plan.media_kind == "image"
+    assert [route.tool for route in plan.routes] == ["generate_svg"]
+    assert infer_signals('a poster that says "VIDEO GAMES"').media_kind == "image"
+    # Outside quotes the word still counts.
+    assert infer_signals("a video of a cat").media_kind == "video"
+
+
+def test_an_upscale_target_is_not_read_from_quoted_lettering() -> None:
+    plan = plan_generation('Upscale my 1K image to 2K. Keep the text "8K".')
+    [route] = plan.routes
+    assert (route.tool, route.params["image_size"]) == ("upscale_image", "2K")
+    assert route.cost is not None and route.cost.usd == pytest.approx(0.0504 + 0.00168)
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "Split the photo into 6 layers",
+        "decompose this photo into 6 separate layers",
+        "split this picture into six layers",
+    ],
+)
+def test_a_layer_count_in_the_brief_is_planned_and_quoted(intent: str) -> None:
+    [route] = plan_generation(intent).routes
+    assert route.tool == "decompose_image"
+    assert route.params["layer_count"] == 6
+    assert route.cost is not None and route.cost.usd == pytest.approx(6 * 0.0336)
+    assert any("the quote is for 6 layers" in caveat for caveat in route.caveats)
+
+
+def test_a_layer_count_outside_what_the_tool_takes_is_brought_into_range() -> None:
+    [route] = plan_generation("split this photo into 8 layers").routes
+    assert route.params["layer_count"] == 6
+    assert any("asks for 8 layers" in caveat for caveat in route.caveats)
+    # Layers the subject has are not the split's.
+    [cake] = plan_generation(
+        "split this photo of a cake with five layers into layers"
+    ).routes
+    assert "layer_count" not in cake.params
+
+
+def test_six_8k_layers_are_a_conflict() -> None:
+    plan = plan_generation(
+        "split this photo into 6 layers", RoutingConstraints(image_size="8K")
+    )
+    assert "layers_exceed_one_response" in _conflict_codes(plan)
+    five = plan_generation(
+        "split this photo into 5 layers", RoutingConstraints(image_size="8K")
+    )
+    assert "layers_exceed_one_response" not in _conflict_codes(five)
+
+
+def test_an_unroutable_pin_stays_a_conflict_when_an_image_task_is_planned() -> None:
+    """The task branch replaced the conflicts already recorded, so an omni
+    pin was dropped without a word and the plan read as honouring it."""
+    plan = plan_generation(
+        "Upscale this image",
+        RoutingConstraints(pinned_model="gemini-omni-1.2-flash"),
+    )
+    assert [route.tool for route in plan.routes] == ["upscale_image"]
+    assert "pinned_model_not_routable" in _conflict_codes(plan)
+
+
+def test_a_transparent_brief_is_not_planned_as_an_opaque_storyboard() -> None:
+    plan = plan_generation("Three-panel image storyboard with a transparent background")
+    assert "generate_storyboard" not in {route.tool for route in plan.routes}
+    assert plan.routes[0].params["background"] == "transparent"
+    [board] = [r for r in plan.rejected if r.tool == "generate_storyboard"]
+    assert "opaque" in board.reason
+    # The board is rejected for being a board, not for its keyframe model:
+    # it was tagged with Flash Lite, which the brief had already rejected.
+    assert board.model == "gemini-nano-banana-3"
+    assert [r.model for r in plan.rejected].count(board.model) == 1
+    # Without transparency the board is still offered.
+    opaque = plan_generation("Three-panel image storyboard of a heist")
+    assert "generate_storyboard" in {route.tool for route in opaque.routes}
+
+
+@pytest.mark.parametrize(
+    ("intent", "model"),
+    [
+        # A poster says nothing of words: it was planned on the text model.
+        ("a poster of a cat", "gemini-nano-banana-3"),
+        ("a vintage travel poster of Rome", "gemini-nano-banana-3"),
+        ("a poster of a cat, no text", "gemini-nano-banana-3"),
+        ("a woman who reads a book by the window", "gemini-nano-banana-3"),
+        # A poster that carries words still goes to the text model.
+        ("a poster with a headline", "gemini-3-pro-image"),
+        ("a poster that says WOW!", "gemini-3-pro-image"),
+        ("a poster with the title Summer Sale", "gemini-3-pro-image"),
+        ("a movie poster titled Night Train", "gemini-3-pro-image"),
+        ("a poster with the slogan Drink Up", "gemini-3-pro-image"),
+        ("a poster with the text 'SALE'", "gemini-3-pro-image"),
+    ],
+)
+def test_a_poster_is_planned_for_text_only_when_it_has_words(
+    intent: str, model: str
+) -> None:
+    assert plan_generation(intent).routes[0].model == model
+
+
+def test_an_svg_size_the_caller_set_is_passed_on() -> None:
+    """An SVG is drawn at 2K when no size is asked for, so a 1K the caller
+    set has to be sent, not left to the default."""
+    [route] = plan_generation("an svg logo", RoutingConstraints(image_size="1K")).routes
+    assert route.params["image_size"] == "1K"
+    assert route.cost is not None
+    assert route.cost.breakdown["usd_per_raster_layer"] == pytest.approx(0.0336)

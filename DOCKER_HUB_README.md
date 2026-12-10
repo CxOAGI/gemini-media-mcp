@@ -12,12 +12,15 @@ Plan, generate, compose, and edit images and video with Gemini image models, Veo
 | **Author** | [CxOAGI](https://github.com/CxOAGI) |
 | **Repository** | [https://github.com/CxOAGI/gemini-media-mcp](https://github.com/CxOAGI/gemini-media-mcp) |
 
-## Available Tools (13)
+## Available Tools (16)
 
 | Tools provided by this Server | Short Description |
 |-------------------------------|-------------------|
 | `plan_generation` | Pick the right tool + model for an intent, with costs and ruled-out options. Generates nothing |
-| `generate_image` | Generate images using Gemini image models |
+| `generate_image` | Generate and edit images using Gemini image models (Nano Banana 3 for most work: 1K to 8K, transparent backgrounds, masked edits) |
+| `upscale_image` | Upscale 1 to 14 existing images to 2K, 4K or 8K |
+| `decompose_image` | Split an image into 3 to 6 stacked layers: a filled-in background and each element on its own transparent canvas |
+| `generate_svg` | Draw an editable, layered SVG with live text, plus a PNG preview |
 | `generate_storyboard` | Render a keyframe per shot and return a real storyboard (inline contact-sheet preview + full-size PNG and HTML on disk) |
 | `generate_video` | Generate videos using VEO models (with optional fast `draft` mode) |
 | `generate_clip` | Generate a whole multi-beat reel in one call, with optional bridges and a fast animatic preview |
@@ -91,7 +94,7 @@ Render one keyframe per shot and compose a real, readable storyboard.
 
 ### Tool: **`generate_image`**
 
-Generate images using Gemini image models
+Generate and edit images using Gemini image models
 
 | Parameters | Type | Description |
 |-----------|------|-------------|
@@ -99,16 +102,29 @@ Generate images using Gemini image models
 | `model` | string **required** | Model to use — no default; name one explicitly (see list below) |
 | `image_uri` | string *optional* | Input image URI for image-to-image generation |
 | `image_base64` | string *optional* | Base64 encoded input image for image-to-image generation |
+| `reference_image_uris` | array *optional* | Up to 14 reference images for multi-image composition |
 | `aspect_ratio` | string *optional* | Output aspect ratio (e.g. `1:1`, `16:9`, `9:16`) |
+| `image_size` | string *optional* | `1K`, `2K`, `4K` or `8K` (uppercase K). `8K` is `gemini-nano-banana-3` only and `gemini-3.1-flash-lite-image` renders `1K` only; a size the model cannot produce is dropped with a warning |
+| `background` | string *optional* | `gemini-nano-banana-3` only. `transparent` returns an RGBA PNG; `opaque` forces a filled background; `auto` (default) lets the model decide. `transparent` on another model is refused before anything is sent |
+| `mask_uri` | string *optional* | `gemini-nano-banana-3` only. A PNG the same pixel size as `image_uri`, white where the edit may paint and black where the image stays. The image must be fully opaque; the edit comes back at its size, so `image_size` `4K` or `8K` is refused beside a mask |
+| `thinking_level` | string *optional* | `minimal`, `medium` or `high`, where the model takes one. Higher is slower and bills more reasoning tokens |
 | `person_generation` | string *optional* | Policy for generating people: `dont_allow`, `allow_adult`, or `allow_all` |
 | `dry_run` | boolean *optional* | Return only the cost estimate; generates nothing |
 | `director_notes` | string *optional* | What the image must get right, in plain words. Gemini 4 Carbon checks each take against them and retakes on a clear fail; see [Virtual director](#virtual-director) |
 | `max_retakes` | integer *optional* | Retakes the director may spend when a check fails, 0 to 2 (default 1) |
 
 **Available Models (GA):**
-- `gemini-3.1-flash-image` - Nano Banana 2; the general-purpose choice; fast, up to 4K output, up to 14 reference images
-- `gemini-3-pro-image` - Nano Banana Pro; 4K, reasoning, multi-turn editing
-- `gemini-3.1-flash-lite-image` - cheapest, but **1K output only** (2K/4K unsupported)
+- `gemini-nano-banana-3` - Nano Banana 3; the general-purpose choice, and the server's default where a tool has one; 1K to 8K, up to 14 reference images, transparent backgrounds and masked edits. $0.0336 / $0.0504 / $0.1134 / $0.3402 per 1K / 2K / 4K / 8K image
+- `gemini-3-pro-image` - Nano Banana Pro; 4K, reasoning, the most reliable text rendering, multi-turn editing
+- `gemini-3.1-flash-lite-image` - cheapest and fastest, but **1K output only**
+- `gemini-nano-banana-2.1` - Nano Banana 2.1; Nano Banana 3's predecessor at the same price, up to 4K
+
+**Deprecated, still served:** `gemini-3.1-flash-image` (Nano Banana 2, the previous default). Google deprecated it on 2026-10-06 with no shutdown date. A request for it runs on it and carries a notice under `warnings`; it bills twice what `gemini-nano-banana-3` does at 1K and 2K.
+
+**Notes:**
+- `gemini-nano-banana-3` returns an opaque image as JPEG and a transparent one as PNG; the saved file's extension follows the bytes
+- When the model returns more than one image, every one is saved and billed and listed in order under `images`; `image_url` is the last
+- Cutouts and depth, surface-normal or segmentation maps need only a prompt on `gemini-nano-banana-3`: pass the photo as `image_uri` and ask (with `background: "transparent"` for a cutout)
 
 ### HTTP transports
 
@@ -124,13 +140,85 @@ The server binds `0.0.0.0` inside a container so the published port is reachable
 > | Retired ID | Gone since | Served by |
 > |---|---|---|
 > | `gemini-3-pro-image-preview` | 2026-06-25 | `gemini-3-pro-image` |
-> | `gemini-3.1-flash-image-preview` | 2026-06-25 | `gemini-3.1-flash-image` |
-> | `imagen-3.0-generate-002` | 2025-11-10 | `gemini-3.1-flash-image` |
-> | `imagen-3.0-capability-001`, `imagen-3.0-capability-002`, `imagen-3.0-fast-generate-001`, `imagen-3.0-generate-001`, `imagen-4.0-fast-generate-001`, `imagen-4.0-generate-001` | 2026-08-17 | `gemini-3.1-flash-image` |
-> | `imagen-4.0-ultra-generate-001` | 2026-08-17 | `gemini-3-pro-image` |
-> | `gemini-2.5-flash-image` | 2026-10-02 (scheduled) | `gemini-3.1-flash-image` |
+> | `gemini-3.1-flash-image-preview` | 2026-06-25 | `gemini-nano-banana-3` |
+> | `imagen-3.0-generate-002` | 2025-11-10 | `gemini-nano-banana-3` |
+> | `imagen-3.0-capability-001`, `imagen-3.0-capability-002`, `imagen-3.0-fast-generate-001`, `imagen-3.0-generate-001`, `imagen-4.0-fast-generate-001`, `imagen-4.0-generate-001`, `imagen-4.0-ultra-generate-001` | 2026-08-17 | `gemini-nano-banana-3` |
+> | `gemini-2.5-flash-image` | 2027-03-15 (scheduled) | `gemini-3.1-flash-lite-image` |
 >
-> Imagen Ultra reroutes to the top Gemini image model rather than dropping to flash, and **`gemini-3-pro-image` is billed at a materially higher rate than `gemini-3.1-flash-image`** — price it with `dry_run` first.
+> The replacements are the ones Google's deprecation table named on 2026-12-08. Imagen Ultra used to reroute to `gemini-3-pro-image`; it now runs on `gemini-nano-banana-3`, which bills less.
+
+*This tool may perform destructive updates.*
+
+*This tool interacts with external entities.*
+
+---
+
+### Tool: **`upscale_image`**
+
+Upscale existing images to 2K, 4K or 8K on `gemini-nano-banana-3`. The picture is kept: same composition and aspect ratio, more detail. There is no prompt.
+
+| Parameters | Type | Description |
+|-----------|------|-------------|
+| `image_uris` | array | The images to upscale, 1 to 14. Sent byte for byte |
+| `image_size` | string *optional* | `2K` (default), `4K` or `8K` |
+| `dry_run` | boolean *optional* | Quote the call and send nothing |
+
+**Notes:**
+- Checked before anything is sent: PNG, JPEG or WEBP; each side 16 to 16,384 px, at most 8192x8192 px, aspect ratio 1:8 to 8:1; and for `8K` a 2K-tier input (more than about 2.1 megapixels, or a long side of 4,096 px); upscale a smaller image to 2K first
+- At most 20 MB of images per call on the Gemini API and 100 MB on Vertex AI, and at most 5 images per `8K` call: every result comes back in one response of at most 65,536 output tokens
+- One upscaled image comes back per input, in order, each with its `source_uri`
+- Billing follows the size each image comes back at, capped at the size asked for, plus 1,120 input tokens per image sent; a dry run quotes the size asked for and those input tokens
+
+*This tool may perform destructive updates.*
+
+*This tool interacts with external entities.*
+
+---
+
+### Tool: **`decompose_image`**
+
+Split an image into 3 to 6 stacked layers on `gemini-nano-banana-3`: layer 0 is the background with the foreground removed and painted in, and each layer above is one element on a transparent canvas the size of the whole image.
+
+| Parameters | Type | Description |
+|-----------|------|-------------|
+| `image_uri` / `image_base64` | string | The image to split (one is required) |
+| `layers` | array *optional* | What each foreground layer holds, back to front, 2 to 5 entries. Named layers separate far more cleanly than a count |
+| `layer_count` | integer *optional* | 3 to 6 layers in all, when `layers` is not given (default 4) |
+| `image_size` | string *optional* | Size of every layer, `1K` (default) to `8K` |
+| `aspect_ratio` | string *optional* | Leave unset: the source's shape is matched to the nearest ratio the model renders |
+| `thinking_level` | string *optional* | `high` for dense layouts; slower |
+| `dry_run` | boolean *optional* | Quote the call and send nothing |
+
+**Notes:**
+- Returns `layers` and `composite_url`, the layers stacked back together to compare with the source. 8K layers are too large to stack, so they come back without it and with a warning
+- **Every layer bills as an image**; a dry run quotes the layers asked for. At most 5 layers fit at `8K`: every layer comes back in one response of at most 65,536 output tokens
+- The call is slow: a three-layer split has taken from 35 seconds to nearly 3 minutes
+- Layers are raster images. For editable text and shapes use `generate_svg`
+
+*This tool may perform destructive updates.*
+
+*This tool interacts with external entities.*
+
+---
+
+### Tool: **`generate_svg`**
+
+Draw an editable, layered SVG on `gemini-nano-banana-3`: wording as live text and artwork in named groups, in one file, with a flattened PNG preview.
+
+| Parameters | Type | Description |
+|-----------|------|-------------|
+| `prompt` | string | What to draw, with any exact wording in quotes |
+| `image_uri` / `image_base64` | string *optional* | An image to redraw as vector artwork |
+| `aspect_ratio` / `image_size` | string *optional* | Shape and canvas size |
+| `thinking_level` | string *optional* | `minimal` is markedly faster and cheaper, and suits simple icons |
+| `dry_run` | boolean *optional* | Quote the call and send nothing |
+
+**Notes:**
+- Returns `svg_url` (the editable file) and `image_url` (the PNG preview)
+- The PNG preview is free. Each raster layer drawn into the SVG bills as an image at the size asked for, up to 2K, and the markup and the model's reasoning as text; a pure-vector SVG has no raster layer. A dry run quotes only the image sent to be redrawn, says so, and gives the price of one raster layer
+- An SVG is drawn at `2K` when `image_size` is unset; `4K` and `8K` enlarge only the preview
+- The text is usually set in a web font the SVG loads from `fonts.googleapis.com`; the response names every host the file loads from
+- The artwork in a group is often an embedded raster image, not vector paths, so the file can run past 10 MB (a logo with two raster layers measured 12.6 MB)
 
 *This tool may perform destructive updates.*
 

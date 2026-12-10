@@ -24,9 +24,10 @@ plugin to Anthropic's official catalog as part of this release.
 2. Publish these repository files. The native installers clone the public repo,
    so an unpushed local manifest cannot be installed from its GitHub URL.
 3. Choose and tag the next Python release. `server.json` currently reserves
-   **0.1.15**; update both version fields if the actual release differs. PyPI
-   0.1.14 does not contain this checkout's new onboarding commands or
-   the registry ownership marker. Do not publish registry metadata against it.
+   **0.1.16**; update both version fields if the actual release differs. The
+   native plugins and `src/client_release.json` already pin 0.1.16, so a plugin
+   installed from `main` cannot start until 0.1.16 is on PyPI: publish the
+   release soon after merging, and expect the plugin CI job to fail until then.
 4. Publish the wheel/sdist through the existing release workflow. Verify that
    the PyPI description includes `mcp-name: io.github.CxOAGI/gemini-media-mcp`.
 5. Verify the new wheel's setup and doctor commands. Released setup

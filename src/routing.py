@@ -18,16 +18,30 @@ a model. Facts with no existing home (relative cost/fidelity of each model,
 tool-level routing rules) are defined here.
 """
 
+import bisect
+import functools
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, get_args
 
 from .image import (
+    _DEPRECATED_IMAGE_MODELS,  # pyright: ignore[reportPrivateUsage]
     _IMAGE_SIZE_SUPPORT,  # pyright: ignore[reportPrivateUsage]
+    _models_rendering,  # pyright: ignore[reportPrivateUsage]
+    _one_of,  # pyright: ignore[reportPrivateUsage]
     _supports_image_size,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_LAYER_COUNT,
+    MAX_LAYERS,
+    MAX_OUTPUT_TOKENS,
+    MAX_UPSCALE_IMAGES,
+    MIN_LAYERS,
+    NANO_BANANA_3,
     ImageModel,
     ImageSize,
+    UpscaleSize,
     resolve_image_model,
 )
 from .omni import (
@@ -87,6 +101,9 @@ BudgetPreference = Literal["cheap", "balanced", "best"]
 Backend = Literal["vertex", "gemini_api", "unknown"]
 ToolName = Literal[
     "generate_image",
+    "upscale_image",
+    "decompose_image",
+    "generate_svg",
     "generate_storyboard",
     "generate_video",
     "generate_video_omni",
@@ -113,9 +130,10 @@ IMAGE_SIZES: tuple[str, ...] = get_args(ImageSize)
 # demoted below any equally-scored replacement and says when it stops.
 DEPRECATED_VIDEO_MODELS: dict[str, str] = {OMNI_PREVIEW_MODEL: OMNI_PREVIEW_SUNSET}
 
-# Tool defaults, mirrored from src/__main__.py so a route that matches the
-# documented default can say so (and win ties against equally-scored models).
-DEFAULT_IMAGE_MODEL = "gemini-3.1-flash-image"
+# Tool defaults, so a route that matches the documented default can say so
+# (and win ties against equally-scored models). The image default is
+# src/image.py's, imported above; the video one is mirrored from
+# src/__main__.py.
 DEFAULT_VIDEO_MODEL = "veo-3.1-fast-generate-001"
 HIGHEST_FIDELITY_VIDEO_MODEL = "veo-3.1-generate-001"
 
@@ -277,20 +295,32 @@ class CostEstimateLike(Protocol):
 
 
 def _estimate_image_cost(
-    model: str, image_size: str, n: int = 1
+    model: str, image_size: str, n: int = 1, *, input_images: int = 0
 ) -> CostEstimateLike | None:
     """Best-effort image cost estimate, or None when pricing is unavailable.
 
     Pricing is a separate, optional module: a missing (or failing) price book
     must never stop the router from answering, so every failure mode collapses
-    to None.
+    to None. ``input_images`` are priced at the model's per-input-image rate.
     """
     try:
         from .pricing import estimate_image_cost
     except ImportError:
         return None
     try:
-        return estimate_image_cost(model, image_size, n)
+        return estimate_image_cost(model, image_size, n, reference_images=input_images)
+    except Exception:  # pragma: no cover - defensive, pricing is advisory only
+        return None
+
+
+def _estimate_svg_cost(image_size: str | None) -> CostEstimateLike | None:
+    """What a layered SVG is known to cost before the call, or None."""
+    try:
+        from .pricing import estimate_svg_cost
+    except ImportError:
+        return None
+    try:
+        return estimate_svg_cost(NANO_BANANA_3, image_size)
     except Exception:  # pragma: no cover - defensive, pricing is advisory only
         return None
 
@@ -452,6 +482,12 @@ class VideoCapabilities:
     max_duration_seconds: float
 
 
+# The cost axis is a ladder of tiers, not a price list. Lite is the cheapest
+# call: Nano Banana 3 and 2.1 match its $0.0336 per 1K image, but bill input
+# at six times its rate and text and thinking output at five, and think at
+# medium where it thinks at minimal. They take the middle rung
+# gemini-3.1-flash-image held as the default; that model now costs twice
+# what they do at 1K and 2K, and sits between them and Pro.
 _IMAGE_PROFILES: dict[str, ModelProfile] = {
     "gemini-3.1-flash-lite-image": ModelProfile(
         model="gemini-3.1-flash-lite-image",
@@ -460,18 +496,42 @@ _IMAGE_PROFILES: dict[str, ModelProfile] = {
         fidelity_index=0.35,
         speed_index=1.0,
         # 1K-only output caps how much detail is available for glyphs, so its
-        # text rendering is the weakest of the three.
+        # text rendering is the weakest of the family.
         text_rendering_index=0.15,
         summary="cheapest and fastest Gemini image model, 1K output only",
+    ),
+    "gemini-nano-banana-3": ModelProfile(
+        model="gemini-nano-banana-3",
+        media_kind="image",
+        cost_index=0.5,
+        fidelity_index=0.70,
+        # Thinks at medium by default, where the model it replaced as the
+        # default thought at minimal.
+        speed_index=0.60,
+        text_rendering_index=0.50,
+        summary=(
+            "balanced default: 1K to 8K, up to 14 reference images, "
+            "transparent backgrounds, masked edits, layers, SVG and upscaling"
+        ),
+    ),
+    "gemini-nano-banana-2.1": ModelProfile(
+        model="gemini-nano-banana-2.1",
+        media_kind="image",
+        cost_index=0.5,
+        # Priced as Nano Banana 3 through 4K, and its predecessor.
+        fidelity_index=0.65,
+        speed_index=0.60,
+        text_rendering_index=0.50,
+        summary="Nano Banana 3's predecessor at the same price: 1K/2K/4K",
     ),
     "gemini-3.1-flash-image": ModelProfile(
         model="gemini-3.1-flash-image",
         media_kind="image",
-        cost_index=0.5,
-        fidelity_index=0.70,
+        cost_index=0.75,
+        fidelity_index=0.60,
         speed_index=0.70,
         text_rendering_index=0.50,
-        summary="balanced default: 1K/2K/4K, up to 14 reference images",
+        summary="deprecated former default: 1K/2K/4K, up to 14 reference images",
     ),
     "gemini-3-pro-image": ModelProfile(
         model="gemini-3-pro-image",
@@ -735,19 +795,30 @@ _TEXT_RENDERING_TERMS: frozenset[str] = frozenset(
         # panel or wood panel carries no text, and it over-triggered a stronger
         # (pricier) text renderer for unrelated images. A storyboard's panels
         # are covered by the storyboard signal plus caption/slug-line/label.
-        "poster",
+        # "poster" is not here either: "a poster of a cat" is a print of a
+        # cat, and a poster that carries words says so ("text", "title",
+        # "headline", quoted wording).
         "sign",
         "signage",
         "slide",
+        "slogan",
         "slug line",
         "slug lines",
         "slugline",
         "sluglines",
         "subtitle",
+        "tagline",
         "text",
+        "that reads",
+        "that says",
+        "title",
         "title card",
+        "titled",
         "typography",
         "ui",
+        "which reads",
+        "which says",
+        "wording",
         "wordmark",
         "words",
     }
@@ -758,6 +829,7 @@ _HIGH_RESOLUTION_TERMS: frozenset[str] = frozenset(
     {
         "2k",
         "4k",
+        "8k",
         "billboard",
         "high resolution",
         "high-res",
@@ -771,6 +843,367 @@ _HIGH_RESOLUTION_TERMS: frozenset[str] = frozenset(
     }
 )
 
+# Work only gemini-nano-banana-3 does. Phrases rather than single words where
+# the single word is as often a style, a subject or an edit as a request: "a
+# flat vector illustration" and "a layered cake" want a picture, "a
+# transparent glass bottle" and "a paper cut-out style fox" an opaque one,
+# "no background clutter" a tidy one, "enlarge the logo" an edit and "a
+# zombie starting to decompose" a subject.
+_TRANSPARENCY_TERMS: frozenset[str] = frozenset(
+    {
+        "alpha channel",
+        "background removal",
+        "background removed",
+        "on transparent",
+        "remove the background",
+        "rgba",
+        "transparent backdrop",
+        "transparent background",
+        "transparent png",
+        "with alpha",
+        "without a background",
+    }
+)
+_IMAGE_SVG_TERMS: frozenset[str] = frozenset(
+    {"editable vector", "svg", "vector file", "vector graphic", "vector graphics"}
+)
+# "upscaled" is left out: "an upscaled poster of a cat" describes the picture
+# wanted, not an existing one to upscale.
+_IMAGE_UPSCALE_TERMS: frozenset[str] = frozenset(
+    {
+        "increase the resolution",
+        "super resolution",
+        "super-resolution",
+        "upres",
+        "upsample",
+        "upsampling",
+        "upscale",
+        "upscaling",
+    }
+)
+_IMAGE_LAYER_TERMS: frozenset[str] = frozenset(
+    {
+        "as layers",
+        "editable layers",
+        "into layers",
+        "layer decomposition",
+        "parallax layers",
+        "separate layers",
+    }
+)
+# In this order: "a layered SVG" is an SVG, and "upscale the layers" is an
+# upscale.
+_IMAGE_TASKS: tuple[tuple[ToolName, frozenset[str], str], ...] = (
+    ("generate_svg", _IMAGE_SVG_TERMS, "an editable layered SVG"),
+    ("upscale_image", _IMAGE_UPSCALE_TERMS, "upscaling an existing image"),
+    ("decompose_image", _IMAGE_LAYER_TERMS, "splitting an image into layers"),
+)
+# The size an upscale brief names: the last one in it ("this 2K photo to 8K").
+_UPSCALE_SIZE_PATTERN = re.compile(r"(?<!\w)([248])k(?!\w)")
+# A size named to rule it out: "to 4K, not 8K", "instead of 8k".
+_RULED_OUT_SIZE = re.compile(
+    r"\b(?:not|no|never|without|instead\s+of|rather\s+than)\s+"
+    r"(?:(?:to|at|in|an?)\s+)?$"
+)
+# 8K asked for as a size, not dropped in as a quality tag. "ultra detailed,
+# 8k, photorealistic", "sharp focus, 8k resolution, masterpiece" and "shot on
+# an 8K RED camera" are prompt habits, and planning them at 8K would quote
+# ten times the 1K price for a render that takes minutes. A size is "in 8K"
+# or "at 8k" (but not "shot in 8K", which is how a photo was taken), "an 8K
+# wallpaper" (a thing made at that size, not a device that records at it),
+# or "8k wallpaper" where it is not one of a run of tags set off by commas.
+# A tag only counts as wanting high resolution, and the plan then says how
+# to ask for 8K; a size read from the wording is named in a note too.
+_EIGHT_K_THINGS = (
+    "resolution|output|image|images|render|wallpaper|picture|photo|photograph|"
+    "print|poster|version|illustration|artwork|painting|drawing|mural|banner|"
+    "texture|panorama|background|graphic|canvas|file"
+)
+_EIGHT_K_DEVICES = (
+    "camera|cameras|sensor|dslr|lens|display|monitor|screen|tv|television|"
+    "drone|phone|footage|video|projector"
+)
+_EIGHT_K_REQUEST = re.compile(
+    r"(?<!\bshot\s)(?<!\bfilmed\s)(?<!\bcaptured\s)(?<!\btaken\s)"
+    r"\b(?:in|at|to)\s+(?:full\s+|native\s+|true\s+)?8k\b"
+    r"|\ban?\s+8k\b(?!(?:\s+[\w-]+){0,3}?\s+(?:" + _EIGHT_K_DEVICES + r")\b)"
+    r"(?=(?:\s+[\w-]+){0,2}?\s+(?:" + _EIGHT_K_THINGS + r")\b)"
+    r"|(?<![,;])(?<![,;]\s)\b8k\s+(?:" + _EIGHT_K_THINGS + r")\b"
+)
+# 8K anywhere in a brief, as a size or as a tag.
+_EIGHT_K_MENTION = re.compile(r"(?<!\w)8k(?!\w)")
+# Words inside quotation marks are what the picture says, not what the brief
+# asks for: "a poster with the text 'UPSCALE AND CONQUER'" wants a poster.
+# The marks sit at word edges, so an apostrophe opens nothing ("don't", "the
+# dogs' bowls", "'90s") and one inside a word closes nothing ("a sign that
+# says 'don't split into layers'").
+_QUOTED_TEXT_PATTERN = re.compile(
+    r"(?<!\w)(?:"
+    r"\"[^\"\n]{1,200}\""
+    r"|'(?!\d)(?:[^'\n]|(?<=\w)'(?=\w)){1,200}'"
+    r"|\u201c[^\u201d\n]{1,200}\u201d"
+    r"|\u2018(?:[^\u2019\n]|(?<=\w)\u2019(?=\w)){1,200}\u2019"
+    r")(?!\w)"
+)
+# What says one thing follows another: "a poster of a cat, then upscale it".
+_IMAGE_SEQUENCE_WORDS = (
+    r"(?:and\s+then|then|and\s+afterwards|afterwards|and\s+after\s+that|after\s+that)"
+)
+# Words that lead into an order and are no part of a picture. They are taken
+# off the end of a render's prompt only where they are the join between the
+# picture and the task: see _before_the_join.
+_ORDER_WORD = (
+    r"(?:and|then|afterwards|after\s+that|next|finally|lastly|now|please|also|"
+    r"just|actually|can\s+you|could\s+you|would\s+you)"
+)
+_ORDER_RUN = re.compile(rf"{_ORDER_WORD}(?:[\s,]+{_ORDER_WORD})*")
+_SEQUENCE_RUN = re.compile(rf"(?:{_IMAGE_SEQUENCE_WORDS}|and)(?:[\s,]+{_ORDER_WORD})*")
+_TRAILING_SEQUENCE = re.compile(
+    r"(?:\s+and)?\s+(?:then|afterwards|after\s+that)"
+    r"(?:\s+(?:please|now|just|also))*$|\s+and$"
+)
+# Punctuation that can stand between a picture and a task ("a fox (then
+# upscale it)", "a cat \u2014 upscale it"), and the part of it that ends a
+# sentence. "!" and "?" are not taken off a prompt's end: "a poster that
+# says WOW!" keeps its mark.
+_JOIN_PUNCTUATION = ",;:.!?([\u2013\u2014"
+_SENTENCE_PUNCTUATION = ".!?;"
+_JOIN_STRIP = " ,;:.([\u2013\u2014-"
+# Where the sentence a task is named in ends. A line break is no sentence
+# end here: plan_generation has already joined the brief's lines.
+_IMAGE_SENTENCE_END = re.compile(r"[.!?](?:\s+|$)")
+_IMAGE_NOUNS = "|".join(
+    re.escape(term) for term in sorted(_IMAGE_TERMS, key=len, reverse=True)
+)
+# "upscale" the order or the job, not the adjective ("an upscale restaurant",
+# "twice as upscale as its neighbour", "an upscale 5-star hotel"). What
+# follows the order is its object, a size or a join; what follows the
+# adjective is the thing it describes.
+_UPSCALE_WORD = re.compile(r"(?<!\w)upscale(?!\w)")
+_UPSCALE_OBJECT = re.compile(
+    r"\s*(?:(?:it|this|that|these|those|them|the|my|our|your|his|her|their|all|"
+    r"both|each|every|to|by|at|into|from|of|a|an|pass|step|again|twice|needed|"
+    r"required|necessary)\b"
+    r"|(?:" + _IMAGE_NOUNS + r")s?\b"
+    r"|(?:x\d+|\d+(?:\.\d+)?x|[248]k|\d+\s*%|\d+\s*(?:px|pixels|times))(?![\w-]))"
+)
+# "upscale" with no object, at the end of its clause or before a join
+# ("upscale and sharpen"), is an order when it opens a sentence, follows a
+# word that leads into one ("then upscale") or ends a run of orders ("crop
+# and upscale"). Otherwise it is the last of a run of descriptions ("a lobby
+# that feels modern and upscale").
+_CLAUSE_FINAL = re.compile(r"\s*(?:$|[^\w\s]|(?:and|or|then|please)\b)")
+_ORDER_LEAD = re.compile(
+    r"\b(?:then|please|now|just|finally|next|lastly|not|never|cannot|"
+    r"(?:do|does|wo|ca|should|need|must)n?['\u2019]?t)$"
+)
+_UPSCALE_AS_ADJECTIVE = re.compile(r"(?<!\w)upscale(?:\s+[\w-]+)?")
+# After an article or a word of degree "upscale" describes ("an upscale and
+# modern hotel", "it looks very upscale"), unless it is the noun for the job
+# ("an upscale to 4K", "the upscale pass").
+_ADJECTIVE_LEAD = re.compile(
+    r"\b(?:(?P<article>a|an|the)|very|more|most|so|quite|too|rather|really|is|"
+    r"are|feels?|looks?|as)$"
+)
+_UPSCALE_AS_NOUN = re.compile(
+    r"\s*(?:(?:pass|step|to|by|of|from|into)\b|[248]k(?![\w-]))"
+)
+# "into layers" as a request to take a picture apart, not as what a subject
+# looks like ("hair cut into layers", "a cake sliced into layers"). It is a
+# request when a verb that takes a picture apart leads to it in its own
+# clause, when the picture itself comes straight before it ("cut it into
+# layers"), or when its sentence is an order about a picture pointed at
+# ("cut the photo I took yesterday into layers").
+_LAYER_COUNT_WORDS = {
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+_LAYER_COUNT = r"(?:\d+|" + "|".join(_LAYER_COUNT_WORDS) + r")"
+_LAYER_ADJECTIVES = (
+    r"(?:(?:separate|distinct|individual|transparent|stacked|editable|"
+    r"registered|full-canvas)\s+)*"
+)
+_INTO_LAYERS = re.compile(
+    rf"\binto\s+(?:{_LAYER_COUNT}\s+)?{_LAYER_ADJECTIVES}layers\b"
+)
+# How many layers a split asks for: "into 6 layers", "five separate layers".
+_LAYER_COUNT_PATTERN = re.compile(
+    rf"\b(?P<count>{_LAYER_COUNT})\s+{_LAYER_ADJECTIVES}layers\b"
+)
+_LAYER_SPLIT_VERB = re.compile(
+    r"\b(?:split|splits|splitting|separate|separating|break|breaks|breaking|"
+    r"decompose|decomposing|divide|dividing|explode|convert|converting|turn|"
+    r"turning|export|exporting|extract|isolate|deliver|output|save|return|"
+    r"segment|segmenting)\b"
+)
+_LAYER_VERB_REACH = 80
+# What ends a clause on the way from a verb to "into layers". "and" does
+# not: "separate the cat and its shadow into layers".
+_LAYER_CLAUSE_BREAK = re.compile(rf"[,;:.!?]|\b{_IMAGE_SEQUENCE_WORDS}\b")
+_LAYER_OBJECT_END = re.compile(
+    r"(?:\b(?P<verb>[\w'\u2019-]+)\s+)?"
+    r"\b(?P<object>it|them|this|that|these|those|"
+    r"(?:(?:the|this|that|my|our|your)\s+(?:[\w'\u2019-]+\s+){0,2})?(?:"
+    + _IMAGE_NOUNS
+    + r")s?)"
+    r"(?:\s+(?:down|up|apart|out))?"
+    r"(?:\s+(?:separated|broken|split|divided|decomposed|exploded|converted|"
+    r"exported|delivered|saved|returned|cut|sliced|turned|put|made))?\s*$"
+)
+# "separate layers of fruit and yogurt" is a parfait, and "a cake with five
+# separate layers" a cake.
+_SEPARATE_LAYERS = re.compile(r"\bseparate\s+layers\b")
+_LAYERS_AS_A_FEATURE = re.compile(
+    r"\b(?:with|has|have|having|of)\s+(?:\d+|two|three|four|five|six|seven|"
+    r"eight|nine|ten|many|several|multiple)\s+$"
+)
+# A layer split named straight after the picture, with no join between
+# ("create a poster as layers"), leaves its connecting word behind.
+_TRAILING_CONNECTOR = re.compile(r"[\s,;:]+(?:as|in|into|with|on|using|and)\s*$")
+# Words that hand the result over, between the picture and "as layers": "a
+# poster of a cat, and give me the result as layers".
+_DELIVERY_LEAD_IN = re.compile(
+    r"(?:[\s,;:.!?]+(?:and\s+then|and|then))?[\s,;:.!?]+(?:please\s+)?"
+    r"(?:give|send|return|deliver|export|save|output|provide|hand)\s+"
+    r"(?:(?:me|us)\s+)?"
+    r"(?:it|them|that|this|the\s+(?:result|results|output|image|picture|file))\s*$"
+)
+# Orders that handle a picture already made, where the clause before the task
+# has no article and no making verb to go by: "resize to 512 wide, then
+# upscale it".
+_IMAGE_HANDLING_VERBS: frozenset[str] = frozenset(
+    {
+        "crop",
+        "flip",
+        "get",
+        "grab",
+        "import",
+        "load",
+        "open",
+        "resize",
+        "rotate",
+        "take",
+        "trim",
+        "use",
+    }
+)
+# Orders that change a picture, which open a run that "upscale" can end:
+# "sharpen and upscale".
+_IMAGE_EDIT_VERBS: frozenset[str] = _IMAGE_HANDLING_VERBS | frozenset(
+    {
+        "brighten",
+        "clean",
+        "colorize",
+        "denoise",
+        "edit",
+        "enhance",
+        "enlarge",
+        "fix",
+        "restore",
+        "retouch",
+        "sharpen",
+        "straighten",
+    }
+)
+# Openings that talk about a picture and do not describe one: "that looks
+# great, now upscale it", "this is blurry, upscale it".
+_NOT_A_DESCRIPTION: frozenset[str] = frozenset(
+    {
+        "good",
+        "great",
+        "here",
+        "it",
+        "looks",
+        "love",
+        "nice",
+        "now",
+        "ok",
+        "okay",
+        "perfect",
+        "thanks",
+        "that",
+        "these",
+        "they",
+        "this",
+        "those",
+        "yes",
+    }
+)
+_IMAGE_CREATION_TERMS: frozenset[str] = frozenset(
+    {"create", "design", "draw", "generate", "make", "paint", "render"}
+)
+# A clause that opens by ordering a picture made, whatever it goes on to
+# name: "create the logo for Acme". "make" and "render" are left out, as
+# often an edit or a noun ("make the logo bigger", "a render of my kitchen").
+_CREATION_START = re.compile(
+    r"(?:please\s+)?(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
+    r"(?:(?:i|we)\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+)?"
+    r"(?:create|design|draw|generate|illustrate|paint|sketch|produce)\b"
+)
+# A picture the caller already has: one they call theirs or point at ("my
+# photo", "this old scan", "my dog's photo"), one from somewhere of theirs
+# ("a photo from my phone"), or one they say they have or made ("I have a
+# render of my kitchen", "a photo I took yesterday"). The owner has to be on
+# the picture itself: "a photo of my dog, then upscale it" makes a new one.
+_OWN_PICTURE_NOUNS = _IMAGE_NOUNS + r"|file|scan|screenshot|jpe?g|png"
+_OWN_PICTURE_PATTERN = re.compile(
+    r"\b(?:this|these|my|our|your|attached|existing|uploaded)\s+"
+    r"(?:[\w'\u2019-]+\s+){0,2}(?:" + _OWN_PICTURE_NOUNS + r")s?\b"
+    r"|\b(?:" + _OWN_PICTURE_NOUNS + r")s?\s+from\s+(?:my|our)\b"
+    r"|\bfrom\s+(?:my|our)\s+(?:phone|camera|gallery|drive|computer|desktop|"
+    r"laptop|library|files|folder|downloads)\b"
+    # "I took", "we recorded": something done to it, so it exists. "I need"
+    # ends the same way and asks for one.
+    r"|\b(?:i|we)\s+(?:\w+ly\s+)?(?:have|had|took|shot|made|drew|got|sent|"
+    r"(?!(?:need|feed|speed|proceed|exceed)\b)\w+ed)\b"
+    r"|\b(?:i|we)['\u2019]ve\b|\bhere(?:\s+is|\s+are|['\u2019]s)\b"
+)
+# The task's own object, when it is the caller's: "draw a cat and upscale my
+# photo" upscales the photo, whatever the brief asked for before it. "the
+# image" and "this poster" are left out: after a description they are the
+# picture just described.
+_OWN_TASK_OBJECT = re.compile(
+    r"\b(?:my|our|your|attached|existing|uploaded)\s+"
+    r"(?:[\w'\u2019-]+\s+){0,2}(?:" + _OWN_PICTURE_NOUNS + r")s?\b"
+)
+# A picture pointed at, in an order about it: "cut the photo I took yesterday
+# into layers", "put the poster above into layers".
+_POINTED_PICTURE = re.compile(
+    r"\b(?:this|these|that|those|the|my|our|your|attached|existing|uploaded)\s+"
+    r"(?:[\w'\u2019-]+\s+){0,2}(?:" + _OWN_PICTURE_NOUNS + r")s?\b"
+)
+_POINTED_PICTURE_REACH = 6
+# A clause that opens by declining is not a description of a picture:
+# "Don't generate a new image, just upscale my photo".
+_DECLINING_START = re.compile(
+    r"(?:please\s+)?(?:don['\u2019]?t|do\s+not|no\s+need|never|not)\b"
+)
+# "the photo" in an order is one that exists ("crop the photo", "make the old
+# family photo sharper", "the screenshot from yesterday"). Inside a
+# description that opens on "a" it is part of the scene ("an illustration of
+# the photo studio"), so this is read only after that.
+_THE_PICTURE_PATTERN = re.compile(
+    r"\bthe\s+(?:[\w'\u2019-]+\s+){0,2}(?:" + _OWN_PICTURE_NOUNS + r")s?\b"
+)
+# A clause that opens on "a" or "an" describes something to make.
+_INDEFINITE_START = re.compile(r"^(?:an?)\s")
+# Words a task's sentence uses for its own object, size and manner. Anything
+# else after the task ("... to 4K with a transparent background") may belong
+# to the picture, and is not in the render's prompt.
+_TASK_TAIL_WORDS: frozenset[str] = frozenset(
+    "it them this that these those the result results image images picture "
+    "photo output file to at in up by for of a an please resolution size "
+    "version final too as well then and me us now afterwards twice again "
+    "times px pixels wide tall print printing each one all both layers layer "
+    "separate editable 2k 4k 8k 2x 4x 8x not no never instead rather than".split()
+)
 # Cheap-and-disposable output: the caller is exploring, not delivering.
 _DRAFT_TERMS: frozenset[str] = frozenset(
     {
@@ -1506,8 +1939,11 @@ def infer_signals(intent: str) -> IntentSignals:
     """
     text = intent.lower()
 
-    video_hits = _matched_terms(text, _VIDEO_TERMS)
-    image_hits = _matched_terms(text, _IMAGE_TERMS)
+    # Words in quotation marks are what the picture says, not what the brief
+    # asks for: 'an SVG icon with the word "video"' wants an icon, and was
+    # planned as a Veo clip.
+    video_hits = _matched_terms(_unquoted(text), _VIDEO_TERMS)
+    image_hits = _matched_terms(_unquoted(text), _IMAGE_TERMS)
     text_hits = _matched_terms(text, _TEXT_RENDERING_TERMS)
     highres_hits = _matched_terms(text, _HIGH_RESOLUTION_TERMS)
     draft_hits = _matched_terms(text, _DRAFT_TERMS)
@@ -1672,7 +2108,7 @@ class RoutingConstraints:
         media_kind: Force image or video routing.
         needs_text_rendering: Output must contain legible text.
         needs_4k: Output must be 4K (image size or video resolution).
-        image_size: Exact image size ("1K"/"2K"/"4K").
+        image_size: Exact image size ("1K"/"2K"/"4K"/"8K").
         aspect_ratio: Exact aspect ratio, e.g. "16:9", "9:16", "1:1".
         num_reference_images: How many reference images will be supplied.
         needs_audio: The video must carry a controllable audio track.
@@ -1913,6 +2349,10 @@ class ResolvedRequest:
     # cheap then upscale" describes the restaurant, and must not drop the
     # render to the 360p tier.
     budget_stated: bool = False
+    # Whether image_size came from the caller rather than from the text. A
+    # size the caller set beats one the brief names, as every constraint
+    # beats an inference.
+    image_size_given: bool = False
 
 
 def _first_not_none(*values: Any) -> Any:
@@ -2022,12 +2462,17 @@ def resolve_request(
     )
     needs_4k = bool(needs_4k)
 
-    # Image size: explicit wins; else 4K when asked for by name; else 2K for
-    # the softer print/large-format words; else the 1K default.
+    # Image size: explicit wins; else 4K when asked for by name, or 8K when
+    # that is the only size named; else 2K for the softer print/large-format
+    # words; else the 1K default.
     if given.image_size is not None:
         image_size = str(given.image_size)
     elif needs_4k:
         image_size = "4K"
+    elif "8k" in signals.matched_terms and _EIGHT_K_REQUEST.search(
+        _unquoted(intent.lower())
+    ):
+        image_size = "8K"
     elif signals.wants_high_resolution:
         image_size = "2K"
     else:
@@ -2137,6 +2582,7 @@ def resolve_request(
         needs_text_rendering=bool(needs_text_rendering),
         needs_4k=needs_4k,
         image_size=image_size,
+        image_size_given=given.image_size is not None,
         num_images=given.num_images if given.num_images is not None else 1,
         aspect_ratio=aspect_ratio,
         num_reference_images=num_reference_images,
@@ -2386,8 +2832,9 @@ def _rank(
 ) -> tuple[RoutedCall, ...]:
     """Order routes best-first, deterministically.
 
-    A model with a published shutdown date ranks after every model without
-    one, whatever it scores. A deprecated model offered as an equal choice is
+    A deprecated model ranks after every model that is not, whatever it
+    scores, with or without a published shutdown date (the image models in
+    ``_DEPRECATED_IMAGE_MODELS`` have none). A deprecated model offered as an equal choice is
     how a caller ends up building on an endpoint with weeks left, and a tie
     break was not enough: it held only while the preview had a GA twin that
     scored level with it (gemini-omni-1.1-flash), and the balanced budget
@@ -2401,7 +2848,8 @@ def _rank(
         profile = profiles.get(route.model)
         fidelity = profile.fidelity_index if profile else 0.0
         return (
-            route.model in DEPRECATED_VIDEO_MODELS,
+            route.model in DEPRECATED_VIDEO_MODELS
+            or route.model in _DEPRECATED_IMAGE_MODELS,
             -route.score,
             -fidelity,
             route.model,
@@ -2414,6 +2862,954 @@ def _rank(
 # ============================================================================
 # Image planning
 # ============================================================================
+
+
+def _unquoted(text: str) -> str:
+    """``text`` with every quoted span filled in, so offsets still line up.
+
+    The filler is one unbroken run that is neither a word nor white space: a
+    pattern that takes up the spaces around a join would otherwise take the
+    quotation with them, and cut it out of the prompt.
+    """
+    return _QUOTED_TEXT_PATTERN.sub(lambda match: "~" * len(match.group(0)), text)
+
+
+def _lower_in_place(text: str) -> str:
+    """``text`` in lower case with every character where it was.
+
+    str.lower() makes a few characters longer ("İ" becomes two), and an
+    offset found in the result would then point at the wrong place in
+    ``text``: "A poster for İstanbul, then upscale it" lost its last letters.
+    """
+    lowered = text.lower()
+    if len(lowered) == len(text):
+        return lowered
+    return "".join(char.lower() if len(char.lower()) == 1 else char for char in text)
+
+
+def _task_text(text: str) -> str:
+    """``text`` as the image-task rules read it: lower case, quotes filled in.
+
+    Every offset into it is an offset into ``text``.
+    """
+    return _unquoted(_lower_in_place(text))
+
+
+@dataclass(frozen=True)
+class _ImageSplit:
+    """An image brief divided into the picture to make and the task on it."""
+
+    # The prompt for generate_image: the brief without the task's sentence.
+    render: str
+    # The task's own words, to the end of their sentence: where an upscale
+    # names its size.
+    task_clause: str
+    # What the task's sentence goes on to say, when that is more than the
+    # task's object and size. It is not in the prompt, so the plan says so.
+    left_out: str
+
+
+@dataclass(frozen=True)
+class _TaskMention:
+    """One place a brief names a single-model image tool, and how it reads."""
+
+    tool: ToolName
+    term: str
+    # The task's own words: from the verb that orders it, when there is one.
+    start: int
+    end: int
+    # "asked" for a request, "declined" for one the brief turns down ("don't
+    # upscale it") and "described" for the same words used of the subject
+    # ("an upscale restaurant", "hair cut into layers").
+    reading: str
+    # What a note quotes when the mention plans nothing.
+    words: str
+    # Named after the picture with no verb of its own ("a logo in editable
+    # layers"): the word that connects the two is no part of the picture.
+    connected: bool
+
+
+@dataclass(frozen=True)
+class _ImageTaskReading:
+    """How a brief's mentions of the single-model image tools read."""
+
+    # The tools asked for, in ``_IMAGE_TASKS`` order: each is ``(tool, what it
+    # does, the words that named it)``.
+    tasks: tuple[tuple[ToolName, str, str], ...]
+    # Where each of those is first asked for, by tool.
+    asked_at: dict[str, _TaskMention]
+    # Where a mention that asks or declines starts, in order: what a
+    # sentence holds when it is about a task and not about the picture.
+    task_starts: tuple[int, ...]
+    # What to say of each tool the brief names and the plan leaves out.
+    notes: tuple[str, ...]
+
+
+# What turns an order down. Narrower than the negators a keyword is read
+# under: "a logo with a drop shadow as layers" asks for layers.
+_TASK_NEGATORS: tuple[str, ...] = tuple(
+    word
+    for word in _VERB_NEGATORS
+    if word not in ("drop", "exclude", "minus", "remove", "sans")
+)
+# Before layers named as a thing ("as layers"), "no" and "without" belong to
+# the picture ("a poster with no text as layers") unless they come straight
+# before it ("no editable layers").
+_AUXILIARY_NEGATORS: tuple[str, ...] = tuple(
+    word for word in _TASK_NEGATORS if word not in ("no", "without", "avoid", "skip")
+)
+_CONNECTED_LAYER_TERMS: frozenset[str] = frozenset(
+    {"as layers", "editable layers", "parallax layers", "separate layers"}
+)
+# Words a pattern can take for the verb of "cut it into layers" that are not
+# one.
+_NOT_A_VERB: frozenset[str] = frozenset(
+    "a an the of in on at with and or for to from by as is are was".split()
+)
+
+
+def _words_before(text: str, start: int, count: int) -> str:
+    """The last ``count`` words of ``text`` before ``start``, however long."""
+    low = start
+    for _ in range(count):
+        boundary = text.rfind(" ", 0, max(0, low - 1))
+        if boundary < 0:
+            return text[:start]
+        low = boundary
+    return text[low:start]
+
+
+def _nearest_negator(before: str, negators: tuple[str, ...]) -> int | None:
+    """Where the negator that governs what follows ``before`` starts, if any.
+
+    Read as ``_negator_precedes`` reads: within the clause, a few words back,
+    and not across a conjunction.
+    """
+    clause = _CLAUSE_BREAK_PATTERN.split(before)[-1]
+    offset = len(before) - len(clause)
+    words = list(_WORD_PATTERN.finditer(clause))[-_NEGATION_WINDOW:]
+    for word in reversed(words):
+        cleaned = word.group(0).replace("\u2019", "'").strip("-\"'")
+        if cleaned in _CLAUSE_BREAK_WORDS:
+            return None
+        if cleaned in negators:
+            return offset + word.start()
+    return None
+
+
+def _turned_down_from(text: str, mention_start: int, *, connected: bool) -> int | None:
+    """Where the words that decline a task start, if the brief declines it.
+
+    "don't upscale it", "no need to split it into layers", "I don't need it
+    as layers".
+    """
+    before = _words_before(text, mention_start, _NEGATION_LOOKBACK_WORDS)
+    base = mention_start - len(before)
+    negators = _AUXILIARY_NEGATORS if connected else _TASK_NEGATORS
+    at = _nearest_negator(before, negators)
+    if at is not None:
+        return base + at
+    if connected:
+        last = list(_WORD_PATTERN.finditer(before))[-1:]
+        if last and last[0].group(0) in ("no", "without"):
+            return base + last[0].start()
+    if _DECLINING_START.match(text, mention_start):
+        # The task's own words open by declining: "don't cut the photo I
+        # took into layers".
+        return mention_start
+    return None
+
+
+def _upscale_is_an_order(text: str, match: re.Match[str]) -> bool:
+    """Whether this "upscale" asks for one, and does not describe a subject."""
+    at = match.start()
+    while at and text[at - 1] == " ":
+        at -= 1
+    described = _ADJECTIVE_LEAD.search(text, max(0, at - 8), at)
+    if described:
+        return bool(described.group("article")) and bool(
+            _UPSCALE_AS_NOUN.match(text, match.end())
+        )
+    if _UPSCALE_OBJECT.match(text, match.end()):
+        return True
+    if not _CLAUSE_FINAL.match(text, match.end()):
+        return False
+    if not at or text[at - 1] in ".!?;:":
+        return True
+    if _ORDER_LEAD.search(text, max(0, at - 16), at):
+        return True
+    # The last of a run of orders: "crop and upscale", "sharpen it, upscale".
+    opening = max(text.rfind(mark, 0, at) for mark in ".!?;:") + 1
+    first = text[opening:at].split()[:1]
+    return bool(first) and first[0].strip(",") in _IMAGE_EDIT_VERBS
+
+
+def _into_layers_start(
+    text: str, match: re.Match[str], sentence_start: int
+) -> int | None:
+    """Where a request to split a picture "into layers" starts, if it is one.
+
+    From the verb that takes the picture apart when there is one, so that
+    the layers it names on the way ("separate the cat and its shadow into
+    layers") are the task's words and not the picture's.
+    """
+    at = match.start()
+    reach = max(sentence_start, at - _LAYER_VERB_REACH)
+    breaks = [found.end() for found in _LAYER_CLAUSE_BREAK.finditer(text, reach, at)]
+    clause_start = breaks[-1] if breaks else reach
+    # Whichever starts nearer "into layers", so that a word of the picture
+    # that is also such a verb ("a split-level house and cut it into
+    # layers") is not taken for the order.
+    starts: list[int] = []
+    verbs = list(_LAYER_SPLIT_VERB.finditer(text, clause_start, at))
+    if verbs:
+        starts.append(verbs[-1].start())
+    held = _LAYER_OBJECT_END.search(text, clause_start, at)
+    if held:
+        verb = held.group("verb")
+        named = "verb" if verb and verb not in _NOT_A_VERB else "object"
+        starts.append(held.start(named))
+    if starts:
+        return max(starts)
+    # An order about a picture pointed at, read in the clause and then in
+    # the whole sentence: "cut the photo, the one I took, into layers".
+    for start in dict.fromkeys((clause_start, sentence_start)):
+        while start < at and text[start] == " ":
+            start += 1
+        if _INDEFINITE_START.match(text[start : start + 3]):
+            continue
+        pointed = _POINTED_PICTURE.search(text, start, at)
+        if (
+            pointed
+            and len(text[start : pointed.start()].split()) <= _POINTED_PICTURE_REACH
+        ):
+            return start
+    return None
+
+
+def _term_uses(
+    term: str, text: str, sentence_ends: list[int]
+) -> list[tuple[int, int, bool, str]]:
+    """Each place ``text`` uses ``term``: its span, whether it asks, its words.
+
+    Three terms are as often a description as a request, and count only as
+    the request: "upscale" ("an upscale restaurant"), "into layers" ("hair
+    cut into layers") and "separate layers" ("separate layers of fruit").
+    """
+    uses: list[tuple[int, int, bool, str]] = []
+    if term == "upscale":
+        for match in _UPSCALE_WORD.finditer(text):
+            if _upscale_is_an_order(text, match):
+                uses.append((match.start(), match.end(), True, term))
+            else:
+                described = _UPSCALE_AS_ADJECTIVE.match(text, match.start())
+                words = described.group(0) if described else term
+                uses.append((match.start(), match.end(), False, words))
+    elif term == "into layers":
+        for match in _INTO_LAYERS.finditer(text):
+            before = bisect.bisect_right(sentence_ends, match.start())
+            sentence_start = sentence_ends[before - 1] if before else 0
+            start = _into_layers_start(text, match, sentence_start)
+            if start is None:
+                uses.append((match.start(), match.end(), False, term))
+            else:
+                uses.append((start, match.end(), True, term))
+    elif term == "separate layers":
+        for match in _SEPARATE_LAYERS.finditer(text):
+            asked = not text.startswith(
+                " of ", match.end()
+            ) and not _LAYERS_AS_A_FEATURE.search(
+                text, max(0, match.start() - 40), match.start()
+            )
+            uses.append((match.start(), match.end(), asked, term))
+    else:
+        for match in _term_pattern(term).finditer(text):
+            uses.append((match.start(), match.end(), True, term))
+    return uses
+
+
+def _task_mentions(text: str) -> list[_TaskMention]:
+    """Every place ``text`` names a single-model image tool, in reading order.
+
+    ``text`` is as ``_task_text`` gives it. Quoted text is left out: it is
+    what the picture says, not what is asked for.
+    """
+    sentence_ends = [found.end() for found in _IMAGE_SENTENCE_END.finditer(text)]
+    mentions: list[_TaskMention] = []
+    for tool, terms, _ in _IMAGE_TASKS:
+        for term in sorted(terms):
+            connected = term in _CONNECTED_LAYER_TERMS
+            for start, end, asked, words in _term_uses(term, text, sentence_ends):
+                reading = "asked" if asked else "described"
+                if asked:
+                    declined_at = _turned_down_from(text, start, connected=connected)
+                    if declined_at is not None:
+                        reading = "declined"
+                        start = min(start, declined_at)
+                mentions.append(
+                    _TaskMention(tool, term, start, end, reading, words, connected)
+                )
+    return sorted(mentions, key=lambda mention: (mention.start, mention.end))
+
+
+@functools.lru_cache(maxsize=32)
+def _read_image_tasks(intent: str) -> _ImageTaskReading:
+    """Which single-model image tools a brief asks for, and which it only names.
+
+    For each tool the last mention that asks or declines decides, as a
+    correction does ("upscale it. Actually, don't upscale it"). A tool the
+    brief names and does not ask for gets a note, so a reading that plans
+    nothing is still one the caller can see.
+    """
+    text = _task_text(intent)
+    mentions = _task_mentions(text)
+    tasks: list[tuple[ToolName, str, str]] = []
+    asked_at: dict[str, _TaskMention] = {}
+    notes: list[str] = []
+    for tool, _, label in _IMAGE_TASKS:
+        named = [mention for mention in mentions if mention.tool == tool]
+        decided = [mention for mention in named if mention.reading != "described"]
+        if decided and decided[-1].reading == "asked":
+            asked = [mention for mention in decided if mention.reading == "asked"]
+            asked_at[tool] = asked[0]
+            terms = sorted({mention.term for mention in asked})
+            tasks.append((tool, label, ", ".join(f"'{term}'" for term in terms)))
+        elif decided:
+            last = decided[-1]
+            notes.append(
+                f"No {tool} step is planned: the brief declines it "
+                f"('{intent[last.start : last.end].strip()}')."
+            )
+        elif named and tool == "upscale_image":
+            notes.append(
+                f"'{named[0].words}' is read as a description, so no upscale is "
+                "planned. To upscale an image, say 'upscale it' or name the "
+                "size ('upscale to 4K')."
+            )
+        elif named:
+            notes.append(
+                f"'{named[0].words}' is read as part of the description, so no "
+                "layer split is planned. To split a picture into layers, say "
+                "'split it into layers'."
+            )
+    return _ImageTaskReading(
+        tasks=tuple(tasks),
+        asked_at=asked_at,
+        task_starts=tuple(
+            mention.start for mention in mentions if mention.reading != "described"
+        ),
+        notes=tuple(notes),
+    )
+
+
+def _image_tasks(request: ResolvedRequest) -> tuple[tuple[ToolName, str, str], ...]:
+    """Every single-model image tool the brief asks for, in ``_IMAGE_TASKS`` order.
+
+    Each is ``(tool, what it does, the words that named it)``.
+    """
+    return _read_image_tasks(request.intent).tasks
+
+
+def _image_task(request: ResolvedRequest) -> tuple[ToolName, str, str] | None:
+    """The single-model image tool a brief asks for, if it asks for one.
+
+    The first in ``_IMAGE_TASKS`` order when it names several.
+    """
+    tasks = _image_tasks(request)
+    return tasks[0] if tasks else None
+
+
+def _other_image_tasks_note(
+    tasks: Sequence[tuple[ToolName, str, str]], covered_tool: str
+) -> str | None:
+    """What to say when a brief names an image task the plan leaves out.
+
+    One plan covers one of the three tools, ``covered_tool``. When it is
+    none of them the plan makes the picture and stops (a storyboard's sheet
+    is not one image to hand on), and every task is left out. "a layered SVG
+    in separate layers" is one request, so layers named beside an SVG are
+    not a second.
+    """
+    covered = next((task for task in tasks if task[0] == covered_tool), None)
+    others = [task for task in tasks if task is not covered]
+    if covered is not None and covered[0] == "generate_svg":
+        others = [task for task in others if task[0] != "decompose_image"]
+    if not others:
+        return None
+    named = " and ".join(f"{label} ({words})" for _, label, words in others)
+    if covered is None:
+        tools = " or ".join(tool for tool, _, _ in others)
+        return (
+            f"No {tools} step is planned: this plan is for the {covered_tool} "
+            f"call that makes the picture. Plan {named} as "
+            f"{'its own call' if len(others) == 1 else 'their own calls'} on "
+            "the result."
+        )
+    return (
+        f"The brief also mentions {named}. This plan covers {covered[1]} only; "
+        "if the other is a further step, plan it as its own call on this "
+        "plan's result."
+    )
+
+
+def _upscale_target(request: ResolvedRequest, clause: str | None = None) -> str:
+    """The size an upscale is planned at.
+
+    The caller's image_size when it is one an upscale targets; else the last
+    size named ("this 2K photo to 8K"), leaving out one named to rule it out
+    ("to 4K, not 8K"); else 2K. The size is looked for in ``clause`` when the
+    brief makes its picture first: there the task's own sentence names the
+    target, and an "8k" among the picture's tags does not.
+    """
+    targets = get_args(UpscaleSize)
+    if request.image_size_given and request.image_size in targets:
+        return request.image_size
+    # Quoted text is what the picture says: 'keep the text "8K"' names no size.
+    where = _task_text(request.intent if clause is None else clause)
+    named = [
+        found.group(1)
+        for found in _UPSCALE_SIZE_PATTERN.finditer(where)
+        if not _RULED_OUT_SIZE.search(where, max(0, found.start() - 24), found.start())
+    ]
+    if named and f"{named[-1]}K" in targets:
+        return f"{named[-1]}K"
+    return request.image_size if request.image_size in targets else "2K"
+
+
+def _makes_a_new_image(clause: str, *, strict: bool = False) -> bool:
+    """Whether the words before a task describe a picture still to be made.
+
+    ``clause`` is as ``_task_text`` gives it. ``strict`` is for a clause that
+    no join divides from the task, where only an opening that says so
+    outright counts.
+    """
+    if _DECLINING_START.match(clause):
+        return False
+    making = _CREATION_START.match(clause)
+    if making:
+        # The verb alone makes nothing: "create separate layers from this
+        # image" works on the image.
+        return bool(re.search(r"\w", clause[making.end() :]))
+    if _OWN_PICTURE_PATTERN.search(clause):
+        return False
+    if _INDEFINITE_START.match(clause):
+        return True
+    if strict or _THE_PICTURE_PATTERN.search(clause):
+        return False
+    if _matched_terms(clause, _IMAGE_CREATION_TERMS):
+        return True
+    # No article and no making verb. A description makes a picture
+    # ("cyberpunk skyline at night, then upscale it"); a word or two, an
+    # order that handles a file, or a remark about a picture works on one
+    # that exists ("sharpen it and upscale it", "resize to 512 wide, then
+    # upscale it", "that looks great, now upscale it").
+    words = clause.split()
+    return (
+        len(words) >= 3
+        and words[0] not in _IMAGE_HANDLING_VERBS
+        and words[0].strip(_JOIN_PUNCTUATION) not in _NOT_A_DESCRIPTION
+    )
+
+
+def _beyond_the_task(words: str) -> str:
+    """What a task's sentence says after its own object and size, if anything.
+
+    "it to 4K with a transparent background" gives "with a transparent
+    background"; "it to 4K for print" gives nothing worth a note.
+    """
+    found = list(re.finditer(r"[\w'-]+", words))
+    meaningful = [
+        word for word in found if word.group(0).lower() not in _TASK_TAIL_WORDS
+    ]
+    if len(meaningful) < 2:
+        return ""
+    first = found.index(meaningful[0])
+    # Its own article goes with the first word that counts: "a red car".
+    if first and found[first - 1].group(0).lower() in ("a", "an", "the"):
+        first -= 1
+    return words[found[first].start() :].strip()
+
+
+def _before_the_join(head: str) -> tuple[int, bool]:
+    """Where the picture's words end in ``head``, the text before a task.
+
+    Everything before a task is the picture, except the join that leads into
+    the task. That is either the punctuation straight before it ("a cat and
+    a dog, upscale it") or the order words between the last punctuation and
+    it ("a cat, and then please upscale it"). Nothing else is taken off, so
+    a description keeps its own "and", commas and closing words ("a sign
+    that says SALE ENDS NOW, then upscale it").
+
+    Returns:
+        The offset the picture ends at, and whether a join was found.
+    """
+    end = len(head.rstrip())
+
+    def last_punctuation(before: int) -> int:
+        return max(head.rfind(mark, 0, before) for mark in _JOIN_PUNCTUATION) + 1
+
+    if end and head[end - 1] in _JOIN_PUNCTUATION:
+        body = len(head[:end].rstrip(_JOIN_STRIP))
+        # The punctuation is the join. Order words set off before it go too:
+        # "a cat. After that, upscale it", "a cat, and then, upscale it".
+        after = last_punctuation(body)
+        tail = head[after:body].strip()
+        if after and tail:
+            run = (
+                _ORDER_RUN
+                if head[after - 1] in _SENTENCE_PUNCTUATION
+                else _SEQUENCE_RUN
+            )
+            if run.fullmatch(tail):
+                body = len(head[:after].rstrip(_JOIN_STRIP))
+        return body, True
+    after = last_punctuation(end)
+    tail = head[after:end].strip()
+    if tail and _ORDER_RUN.fullmatch(tail):
+        return len(head[:after].rstrip(_JOIN_STRIP)), True
+    trailing = _TRAILING_SEQUENCE.search(head, 0, end)
+    if trailing:
+        return len(head[: trailing.start()].rstrip(_JOIN_STRIP)), True
+    return end, False
+
+
+def _before_the_task(text: str, mention: _TaskMention) -> tuple[int, bool]:
+    """Where the picture's words end before ``mention``, and whether at a join."""
+    end = mention.start
+    if mention.connected:
+        connector = _TRAILING_CONNECTOR.search(text, 0, end)
+        if connector:
+            end = connector.start()
+        delivery = _DELIVERY_LEAD_IN.search(text, 0, end)
+        if delivery:
+            return len(text[: delivery.start()].rstrip(_JOIN_STRIP)), True
+    return _before_the_join(text[:end])
+
+
+def _split_image_render_and_task(
+    intent: str, task: tuple[ToolName, str, str]
+) -> _ImageSplit | None:
+    """Divide a brief that makes a new image and then works on it.
+
+    "a poster of a cat, then upscale it to 8K" makes the poster first, and
+    upscale_image alone would have nothing to upscale. Only upscale_image and
+    decompose_image need a picture to start from; generate_svg makes its own.
+
+    The render's prompt is everything before the task, less the join that
+    leads into it, so no part of the description can be dropped on the way.
+
+    Returns:
+        The split, or None when the brief works on an existing picture
+        ("upscale this photo", "take my photo and upscale it").
+    """
+    tool = task[0]
+    if tool not in ("upscale_image", "decompose_image"):
+        return None
+    reading = _read_image_tasks(intent)
+    mention = reading.asked_at.get(tool)
+    if mention is None:
+        return None
+    text = _task_text(intent)
+    sentence = _IMAGE_SENTENCE_END.search(text, mention.end)
+    clause_end = sentence.start() if sentence else len(intent)
+    if _OWN_TASK_OBJECT.search(text, mention.start, clause_end):
+        return None
+    cut, joined = _before_the_task(text, mention)
+    render = intent[:cut].strip()
+    if not render or not _makes_a_new_image(text[:cut].strip(), strict=not joined):
+        return None
+
+    # Sentences after the task's own go on describing the picture ("...and
+    # upscale it to 4K. Use a watercolor style."). One that asks for more
+    # work, or declines some, is left to the notes on tasks.
+    kept: list[str] = []
+    at = sentence.end() if sentence else len(intent)
+    while at < len(intent):
+        following = _IMAGE_SENTENCE_END.search(text, at)
+        stop = following.end() if following else len(intent)
+        about_a_task = bisect.bisect_left(reading.task_starts, at) < bisect.bisect_left(
+            reading.task_starts, stop
+        )
+        piece = intent[at:stop].strip()
+        if piece and not about_a_task:
+            kept.append(piece)
+        at = stop
+    if kept:
+        joiner = " " if render[-1] in _SENTENCE_PUNCTUATION else ". "
+        render = f"{render}{joiner}{' '.join(kept)}"
+    # What the task's sentence goes on to say, up to the next task it names:
+    # that one is the note on tasks left out to speak for.
+    following_task = bisect.bisect_left(reading.task_starts, mention.end)
+    tail_end = clause_end
+    if following_task < len(reading.task_starts):
+        tail_end = min(clause_end, reading.task_starts[following_task])
+    return _ImageSplit(
+        render=render,
+        task_clause=intent[mention.start : clause_end],
+        left_out=_beyond_the_task(intent[mention.end : tail_end].strip(_JOIN_STRIP)),
+    )
+
+
+def _plan_image_render_then_task(
+    request: ResolvedRequest, split: _ImageSplit, task: tuple[ToolName, str, str]
+) -> tuple[
+    tuple[RoutedCall, ...],
+    tuple[RejectedRoute, ...],
+    tuple[RoutingConflict, ...],
+    tuple[str, ...],
+    tuple[WorkflowStep, ...] | None,
+]:
+    """Plan a new image, then the upscale or the layer split it was made for.
+
+    The routes are the render's, ranked as any image brief is. The workflow
+    is the render's best route, then the task's tool on its output; None
+    when the best route is not a generate_image call to hand on, and a note
+    or the conflicts say why.
+    """
+    tool, _, _ = task
+    if tool == "upscale_image":
+        target = _upscale_target(request, split.task_clause)
+        # An 8K upscale needs a 2K-tier input; 2K and 4K take a 1K one.
+        render_size = "2K" if target == "8K" else "1K"
+    else:
+        # The layers come back at the size asked for. The picture is made at
+        # that size too, up to 4K: an 8K render is over the pixel limit for
+        # an input, so decompose_image would refuse what step 1 billed for.
+        target = request.image_size
+        render_size = "4K" if target == "8K" else target
+    render_request = replace(
+        request,
+        intent=split.render,
+        image_size=render_size,
+        needs_4k=False,
+        image_size_given=False,
+    )
+    routes, rejected, conflicts, notes = _plan_image(render_request)
+    # The task route is the second step's, on its one model; the pin, if
+    # any, was planned against the render.
+    task_routes, _, _, _ = _plan_image_task(
+        request, None, task, task_clause=split.task_clause, standalone=False
+    )
+    [task_route] = task_routes
+    best = routes[0] if routes and routes[0].tool == "generate_image" else None
+    if best is None:
+        # A storyboard, say: its sheet is not one image_url to hand on. The
+        # caller's note on tasks left out names this one with the rest.
+        return routes, rejected, conflicts, notes, None
+
+    notes = (
+        *notes,
+        "Read as a picture still to be made: step 1 renders it from the "
+        f"brief's words before the task, and step 2 runs {tool} on the "
+        "result. If the picture already exists, skip step 1 and pass it to "
+        "step 2.",
+    )
+    if split.left_out:
+        notes = (
+            *notes,
+            f'After the task the brief goes on "{split.left_out}", which is '
+            "not in step 1's prompt. If it describes the picture, add it "
+            "there.",
+        )
+    if tool == "upscale_image":
+        hand_off = "Pass step 1's image_url as image_uris."
+        if render_size == "2K" and any(
+            conflict.code == "image_size_unsupported_by_pinned_model"
+            for conflict in conflicts
+        ):
+            # The conflict says to ask for a size the pinned model renders,
+            # but this size is the plan's own and not the caller's to set.
+            notes = (
+                *notes,
+                "Step 1 is at 2K because an 8K upscale needs a 2K-tier "
+                f"input, which {request.pinned_model} does not render, so "
+                f"the plan uses {best.model}. To keep the pin, render at "
+                "1K, upscale that to 2K, and upscale the result to 8K.",
+            )
+        if target in ("2K", "4K") and _supports_image_size(best.model, target):
+            notes = (
+                *notes,
+                f"generate_image can render at {target} in one call "
+                f"(image_size={target}). Render small first only to approve "
+                "the picture before paying for the larger size.",
+            )
+    else:
+        hand_off = "Pass step 1's image_url as image_uri, and name the layers."
+        if render_size != target:
+            notes = (
+                *notes,
+                f"Step 1 renders at {render_size}, not {target}: an {target} "
+                "picture is larger than decompose_image takes as its input. "
+                f"Step 2 returns the layers at {target}, and each bills at "
+                "that size.",
+            )
+    # What the second step's own route would warn of, which has no route in
+    # this plan to carry it.
+    notes = (
+        *notes,
+        *(
+            f"Step 2 ({tool}): {caveat}"
+            for caveat in task_route.caveats
+            if caveat not in best.caveats
+        ),
+    )
+    quotes = [r.cost.usd for r in (best, task_route) if r.cost is not None]
+    if len(quotes) == 2 and request.num_images > 1:
+        # The second step's quote is for one image; which of the first
+        # step's images go on to it is the caller's to choose.
+        each = "upscaled" if tool == "upscale_image" else "split"
+        notes = (
+            *notes,
+            f"Step 1 quotes ${quotes[0]:.4f} ({best.model}, {render_size}, "
+            f"{request.num_images} images) and step 2 ${quotes[1]:.4f} for "
+            f"each image {each} ({tool}, {target}).",
+        )
+    elif len(quotes) == 2:
+        notes = (
+            *notes,
+            f"The two steps quote ${quotes[0]:.4f} ({best.model}, "
+            f"{render_size}) and ${quotes[1]:.4f} ({tool}, {target}): "
+            f"${sum(quotes):.4f} in all.",
+        )
+    workflow = (
+        WorkflowStep(
+            order=1,
+            tool="generate_image",
+            params=best.params,
+            rationale=f"Render the picture first, on {best.model} at {render_size}.",
+        ),
+        WorkflowStep(
+            order=2,
+            tool=tool,
+            params=task_route.params,
+            rationale=f"{task_route.rationale}. {hand_off}",
+        ),
+    )
+    return routes, rejected, conflicts, notes, workflow
+
+
+def _plan_image_brief(
+    request: ResolvedRequest,
+    constraints: RoutingConstraints | None,
+    tasks: Sequence[tuple[ToolName, str, str]],
+) -> tuple[
+    tuple[RoutedCall, ...],
+    tuple[RejectedRoute, ...],
+    tuple[RoutingConflict, ...],
+    tuple[str, ...],
+    tuple[WorkflowStep, ...] | None,
+]:
+    """Plan an image brief that names one of the single-model image tools.
+
+    The tool alone when the brief works on a picture that exists, and the
+    picture and then the tool when it describes one to make.
+    """
+    task = tasks[0]
+    split = _split_image_render_and_task(request.intent, task)
+    if split is None:
+        return (*_plan_image(request), None)
+    # The clause that makes the picture may name a task of its own ("create
+    # a poster as layers and then upscale it"). That one comes first, with
+    # its own render, and the note on tasks left out names the other.
+    inner = resolve_request(split.render, infer_signals(split.render), constraints)
+    inner_tasks = _image_tasks(inner) if inner.media_kind == "image" else ()
+    if inner_tasks:
+        return _plan_image_brief(inner, constraints, inner_tasks)
+    return _plan_image_render_then_task(request, split, task)
+
+
+def _layer_count(text: str) -> int | None:
+    """How many layers a split asks for, read from ``text``, or None.
+
+    The last count named that is not a feature of the subject ("a cake with
+    five layers"). ``text`` is as ``_task_text`` gives it.
+    """
+    counts = [
+        found["count"]
+        for found in _LAYER_COUNT_PATTERN.finditer(text)
+        # Read up to the space after the count, where the feature pattern
+        # ends: "with five " is a cake's, "into five " a split's.
+        if not _LAYERS_AS_A_FEATURE.search(
+            text, max(0, found.start() - 40), found.end("count") + 1
+        )
+    ]
+    if not counts:
+        return None
+    word = counts[-1]
+    return int(word) if word.isdigit() else _LAYER_COUNT_WORDS[word]
+
+
+def _output_image_tokens(image_size: str) -> int | None:
+    """Output tokens one gemini-nano-banana-3 image at ``image_size`` bills."""
+    try:
+        from .pricing import output_image_tokens
+    except ImportError:
+        return None
+    return output_image_tokens(NANO_BANANA_3, image_size)
+
+
+def _plan_image_task(
+    request: ResolvedRequest,
+    pinned: str | None,
+    task: tuple[ToolName, str, str],
+    *,
+    task_clause: str | None = None,
+    standalone: bool = True,
+) -> tuple[list[RoutedCall], list[RejectedRoute], list[RoutingConflict], list[str]]:
+    """Plan an upscale, a layer decomposition or a layered SVG.
+
+    Each runs on gemini-nano-banana-3 alone and has its own tool, so there is
+    one route and every other model is excluded with that as the reason.
+
+    ``standalone`` is False when the route is the second step of a plan that
+    makes its picture first: the step's rationale then says where its input
+    comes from, and ``task_clause`` is the task's own words, where its size
+    and an upscale's target or a split's layer count are named.
+    """
+    tool, label, named = task
+    model = NANO_BANANA_3
+    params: dict[str, Any] = {}
+    caveats: list[str] = []
+    conflicts: list[RoutingConflict] = []
+    images = 1
+    input_images = 0
+    svg_quote = False
+    svg_size: str | None = None
+
+    if tool == "upscale_image":
+        size = _upscale_target(request, task_clause)
+        # Each image sent bills as an input image, whatever it holds.
+        input_images = 1
+        if request.image_size_given and request.image_size != size:
+            caveats.append(
+                f"image_size={request.image_size} is not a size an upscale "
+                f"targets (2K, 4K or 8K); planned at {size}."
+            )
+        params["image_size"] = size
+        if standalone:
+            caveats += [
+                "Pass the images to upscale as image_uris (1 to "
+                f"{MAX_UPSCALE_IMAGES}); upscale_image takes no prompt and no "
+                "aspect ratio.",
+                "Read as work on an image that exists. If the picture is "
+                "still to be made, call generate_image first, at 2K when "
+                "this is an 8K upscale, and pass its image_url here.",
+            ]
+        caveats.append(
+            "The quote is for one image at the size asked for, and the input "
+            "tokens it is sent as. The bill is per image and follows the "
+            "size each one comes back at."
+        )
+        if size == "8K" and standalone:
+            caveats.append(
+                "8K needs a 2K-tier input, more than about 2.1 megapixels or a "
+                "long side of 4096 px; upscale a smaller image to 2K first."
+            )
+    elif tool == "decompose_image":
+        size = request.image_size
+        images = DEFAULT_LAYER_COUNT
+        asked = _layer_count(
+            _task_text(request.intent if task_clause is None else task_clause)
+        )
+        if asked is not None:
+            images = min(max(asked, MIN_LAYERS), MAX_LAYERS)
+            params["layer_count"] = images
+            if images != asked:
+                caveats.append(
+                    f"The brief asks for {asked} layers; decompose_image "
+                    f"returns {MIN_LAYERS} to {MAX_LAYERS}, background "
+                    f"included, so this plan asks for {images}."
+                )
+        if size != "1K":
+            params["image_size"] = size
+        per_layer = _output_image_tokens(size)
+        if per_layer is not None and images * per_layer > MAX_OUTPUT_TOKENS:
+            fits = MAX_OUTPUT_TOKENS // per_layer
+            conflicts.append(
+                RoutingConflict(
+                    code="layers_exceed_one_response",
+                    detail=(
+                        f"{images} layers at {size} are {images * per_layer:,} "
+                        f"output tokens, more than the {MAX_OUTPUT_TOKENS:,} "
+                        "one response holds; decompose_image refuses it."
+                    ),
+                    resolution=(
+                        f"Ask for at most {fits} layers at {size}, or a "
+                        "smaller image_size."
+                    ),
+                )
+            )
+        if standalone:
+            caveats += [
+                "Pass the image as image_uri, and name the foreground elements "
+                "in layers: named layers separate more cleanly than a count.",
+                "Read as work on an image that exists. If the picture is "
+                "still to be made, call generate_image first and pass its "
+                "image_url here.",
+            ]
+        caveats.append(
+            f"Every layer bills as an image; the quote is for {images} layers."
+        )
+    else:
+        size = request.image_size
+        svg_quote = True
+        params["prompt"] = request.intent
+        # An SVG is drawn at 2K when no size is asked for, not at the 1K a
+        # picture defaults to, so a size the caller set is passed on.
+        svg_size = size if request.image_size_given or size != "1K" else None
+        if svg_size is not None:
+            params["image_size"] = svg_size
+        if request.aspect_ratio is not None:
+            params["aspect_ratio"] = request.aspect_ratio
+        caveats.append(
+            "The PNG preview is free. Each raster layer the model draws into "
+            "the SVG bills as an image, and its markup and reasoning as "
+            "text; none of that is known before the call, so the quote is "
+            "a floor. A real run reports what was metered."
+        )
+    if request.backend == "vertex":
+        caveats.append(
+            "Gemini image models require Vertex location='global'; the "
+            "server swaps in a global-location client automatically."
+        )
+
+    if pinned is not None and pinned != model:
+        conflicts.append(
+            RoutingConflict(
+                code="image_task_unsupported_by_pinned_model",
+                detail=f"pinned_model={pinned} cannot do {label}; {tool} runs on {model}.",
+                resolution=f"Drop the pin, or pin {model}.",
+            )
+        )
+    rejected = [
+        RejectedRoute(
+            model=other,
+            reason=f"{other} excluded: {label} is {model} only.",
+            tool=tool,
+        )
+        for other in sorted(LIVE_IMAGE_MODELS)
+        if other != model
+    ]
+    route = RoutedCall(
+        tool=tool,
+        model=model,
+        params=params,
+        score=_score_route(
+            _IMAGE_PROFILES[model],
+            request,
+            demanded_capabilities=(),
+            quality_is_demanded=size != "1K",
+            default_model=DEFAULT_IMAGE_MODEL,
+        ),
+        rationale=f"{tool} on {model}: the brief asks for {label} ({named})",
+        caveats=tuple(caveats),
+        cost=(
+            _estimate_svg_cost(svg_size)
+            if svg_quote
+            else _estimate_image_cost(model, size, images, input_images=input_images)
+        ),
+    )
+    return [route], rejected, conflicts, []
 
 
 def _plan_image(
@@ -2459,8 +3855,49 @@ def _plan_image(
             )
             pinned = None
 
+    task = _image_task(request)
+    if task is not None:
+        routes, rejected, task_conflicts, task_notes = _plan_image_task(
+            request, pinned, task
+        )
+        return (
+            tuple(routes),
+            tuple(rejected),
+            # A pin already found unroutable above stays a conflict: the task
+            # is planned without it, and must not read as planned with it.
+            (*conflicts, *task_conflicts),
+            tuple(notes + task_notes),
+        )
+
+    transparent_terms = _matched_terms(
+        _unquoted(request.intent.lower()), _TRANSPARENCY_TERMS
+    )
+
     for model in sorted(LIVE_IMAGE_MODELS):
         profile = _IMAGE_PROFILES[model]
+
+        # RULE transparency: a transparent background is one model's to give.
+        # The others render opaque images, and generate_image refuses the
+        # request on them, so a route to one would be a route to a refusal.
+        if transparent_terms and model != NANO_BANANA_3:
+            reason = (
+                f"{model} excluded: it cannot render a transparent background "
+                f"({NANO_BANANA_3} only)."
+            )
+            rejected.append(
+                RejectedRoute(model=model, reason=reason, tool="generate_image")
+            )
+            if pinned == model:
+                conflicts.append(
+                    RoutingConflict(
+                        code="transparency_unsupported_by_pinned_model",
+                        detail=reason,
+                        resolution=(
+                            f"Pin {NANO_BANANA_3}, or ask for an opaque background."
+                        ),
+                    )
+                )
+            continue
 
         # RULE image-size: the only hard image capability rule. Imported from
         # image.py so it cannot drift from what generate_image enforces.
@@ -2480,15 +3917,15 @@ def _plan_image(
                         detail=reason,
                         resolution=(
                             f"Request image_size={supported} on {model}, or switch "
-                            f"to {DEFAULT_IMAGE_MODEL}/gemini-3-pro-image for "
-                            f"{request.image_size}."
+                            f"to {_one_of(_models_rendering(request.image_size))} "
+                            f"for {request.image_size}."
                         ),
                     )
                 )
             continue
 
         # Capability terms the request actually asked about. Text rendering is
-        # a soft preference, not a filter: every Gemini 3.x image model can
+        # a soft preference, not a filter: every Gemini image model can
         # put words on a canvas, they just differ in how legible the result is.
         demanded: list[float] = []
         reasons: list[str] = []
@@ -2496,7 +3933,7 @@ def _plan_image(
             demanded.append(profile.text_rendering_index)
             reasons.append("text has to be legible")
         if request.num_reference_images > 6:
-            # All three take up to 14 references, but keeping many subjects
+            # Every one takes up to 14 references, but keeping many subjects
             # coherent is a fidelity problem.
             demanded.append(profile.fidelity_index)
             reasons.append(f"{request.num_reference_images} reference images")
@@ -2510,6 +3947,8 @@ def _plan_image(
             # models meet — which is why raising capability_fit would otherwise
             # have moved a plain 4K brief off the documented default.
             reasons.append(f"{request.image_size} output")
+        if transparent_terms:
+            reasons.append("a transparent background")
 
         quality_is_demanded = (
             request.budget == "best" or request.needs_4k or request.image_size != "1K"
@@ -2523,9 +3962,16 @@ def _plan_image(
         )
 
         caveats: list[str] = []
+        deprecation = _DEPRECATED_IMAGE_MODELS.get(model)
+        if deprecation is not None:
+            replacement, announced = deprecation
+            caveats.append(
+                f"Deprecated by Google on {announced}, with no shutdown date "
+                f"yet; {replacement} is the replacement it recommends."
+            )
         if request.backend == "vertex":
             caveats.append(
-                "Gemini 3.x image models require Vertex location='global'; the "
+                "Gemini image models require Vertex location='global'; the "
                 "server swaps in a global-location client automatically."
             )
         if request.num_reference_images > MAX_IMAGE_REFERENCE_IMAGES:
@@ -2551,6 +3997,8 @@ def _plan_image(
         }
         if request.aspect_ratio is not None:
             params["aspect_ratio"] = request.aspect_ratio
+        if transparent_terms:
+            params["background"] = "transparent"
 
         rationale = f"{model}: {profile.summary}"
         if reasons:
@@ -2585,7 +4033,26 @@ def _plan_image(
     # the helper on the storyboard signal, so a plain image request (no board
     # vocabulary) gets no storyboard route.
     storyboard_route = _plan_storyboard_route(request)
-    if storyboard_route is not None:
+    if storyboard_route is not None and transparent_terms:
+        # generate_storyboard has no background to ask for, and its sheet is
+        # an opaque PNG, so a board is no answer to a transparent brief. The
+        # board's keyframe model was scored without the transparency rule,
+        # so it may be a model the brief already rejected; the rejection is
+        # the tool's, and it holds on the one model that does transparency.
+        rejected.append(
+            RejectedRoute(
+                model=NANO_BANANA_3,
+                reason=(
+                    "generate_storyboard excluded: its keyframes and contact "
+                    f"sheet are opaque, even on {NANO_BANANA_3}, and the brief "
+                    "asks for a transparent background. Render each panel with "
+                    f"generate_image on {NANO_BANANA_3} and "
+                    "background='transparent'."
+                ),
+                tool="generate_storyboard",
+            )
+        )
+    elif storyboard_route is not None:
         routes.append(storyboard_route)
 
     ranked = _rank(routes, _IMAGE_PROFILES)
@@ -6321,6 +7788,7 @@ def plan_generation(
     split = _split_render_and_upscale(render_intent, upscale) if upscale else None
     workflow: tuple[WorkflowStep, ...] | None = None
     workflow_blocked = False
+    image_upscale_retracted = False
     if split is not None:
         # "Generate X, then upscale it": the upscale needs the render first.
         chained = _plan_render_then_upscale(request, constraints, *split)
@@ -6335,14 +7803,102 @@ def plan_generation(
     elif upscale is not None:
         routes, rejected, conflicts, notes = _plan_upscale(request)
     elif request.media_kind == "image":
-        routes, rejected, conflicts, notes = _plan_image(request)
+        tasks = _image_tasks(request)
+        # Tasks the brief asks for that go when a retracted upscale takes
+        # its clause, and what follows it, out of the plan.
+        dropped: tuple[tuple[ToolName, str, str], ...] = ()
+        if declined and tasks and tasks[0][0] == "upscale_image":
+            # Asked for, then retracted ("then upscale it. actually don't"):
+            # the picture alone, planned from its own clause.
+            image_split = _split_image_render_and_task(request.intent, tasks[0])
+            if image_split is not None:
+                retracted_signals = infer_signals(image_split.render)
+                retracted = resolve_request(
+                    image_split.render, retracted_signals, constraints
+                )
+                if retracted.media_kind == "image":
+                    signals, request = retracted_signals, retracted
+                    kept = _image_tasks(request)
+                    dropped = tuple(
+                        task
+                        for task in tasks
+                        if task[0] != "upscale_image" and task not in kept
+                    )
+                    tasks = kept
+                    image_upscale_retracted = True
+        if tasks:
+            routes, rejected, conflicts, notes, workflow = _plan_image_brief(
+                request, constraints, tasks
+            )
+        else:
+            routes, rejected, conflicts, notes = _plan_image(request)
+        if routes and (tasks or dropped):
+            # The plan covers the task its workflow ends on, or the tool its
+            # one route calls; when that is neither, it makes the picture
+            # and every task is still to plan.
+            covered_tool = workflow[-1].tool if workflow else routes[0].tool
+            if other_tasks := _other_image_tasks_note((*tasks, *dropped), covered_tool):
+                notes = (*notes, other_tasks)
+        # A task word that plans nothing is still a reading to show: one the
+        # brief declines ("don't split it into layers") or uses of its
+        # subject ("an upscale restaurant", "hair cut into layers").
+        notes = (*notes, *_read_image_tasks(request.intent).notes)
+        renders = bool(routes) and routes[0].tool == "generate_image"
+        eight_k = _EIGHT_K_REQUEST.search(_task_text(request.intent))
+        if (
+            not tasks
+            and routes
+            and not request.image_size_given
+            and request.image_size != "8K"
+            and _EIGHT_K_MENTION.search(_task_text(request.intent))
+        ):
+            notes = (
+                *notes,
+                (
+                    f"'8k' in the brief was read as a quality tag, not a size: "
+                    f"planned at {request.image_size}. Set image_size='8K' for "
+                    f"an 8K render, which only {NANO_BANANA_3} makes."
+                )
+                if renders
+                else (
+                    "'8k' in the brief was read as a quality tag, not a size: "
+                    f"{routes[0].tool} sets its own."
+                ),
+            )
+        elif (
+            eight_k
+            and request.image_size == "8K"
+            and not request.image_size_given
+            and not any(tool == "upscale_image" for tool, _, _ in tasks)
+        ):
+            notes = (
+                *notes,
+                f"8K is read from the brief as the size asked for "
+                f"('{eight_k.group(0)}'). An 8K image costs about ten times "
+                "a 1K one and takes minutes; set image_size to plan another "
+                "size.",
+            )
+        if declined and not image_upscale_retracted:
+            notes = (
+                *notes,
+                (
+                    "The brief asks for an upscale and also declines one. "
+                    "This plan keeps the upscale it asks for; if none is "
+                    "wanted, make no call."
+                )
+                if any(tool == "upscale_image" for tool, _, _ in tasks)
+                else (
+                    "No upscale step is planned: the brief declines it, and "
+                    "the render's prompt leaves that clause out."
+                ),
+            )
     else:
         routes, rejected, conflicts, notes = _plan_video(request)
 
     extra_notes = list(notes)
     if upscale is None and adjective_note is not None and request.media_kind == "video":
         extra_notes.append(adjective_note)
-    if declined and request.media_kind == "video":
+    if declined and (request.media_kind == "video" or image_upscale_retracted):
         extra_notes.append(
             "No upscale step is planned: the brief's last word on upscaling "
             "declines it, and the render's prompt leaves that clause out."

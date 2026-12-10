@@ -154,6 +154,12 @@ SUBJECT_KEY = "S"
 # text, so a caller's input can never reach the prompt through a role.
 _REFERENCE_KINDS: dict[str, tuple[str, str, str]] = {
     "source": ("E", "the source image", "the image the caller asked to edit"),
+    "mask": (
+        "M",
+        "the mask",
+        "the mask the edit was confined to: white where the source image "
+        "could change, black where it had to stay as it was",
+    ),
     "first_frame": (
         "F",
         "the first frame",
@@ -546,13 +552,33 @@ def build_derive_request(
     notes: str, generation_prompt: str, media_kind: MediaKind
 ) -> tuple[str, str]:
     """System and user text for the derive call."""
+    # A render can return several images (one per object, a set of
+    # variations), and the reviewer is shown them all. Told "one image", the
+    # model skipped a note that compares them ("each sticker a different
+    # fruit") or kept it, depending on how it was worded.
+    looked_at = (
+        "the image, or the several images, that one AI render returns"
+        if media_kind == "image"
+        else f"one AI-generated {media_kind}"
+    )
     system = "\n".join(
         [
             "You are a director's assistant. You turn a director's notes into "
             f"a short list of checks that a reviewer can verify by looking at "
-            f"one AI-generated {media_kind}.",
+            f"{looked_at}.",
             "",
             "Rules:",
+            *(
+                [
+                    "- The reviewer sees every image the render returns, "
+                    "together. A note about the images as a set (how many "
+                    "there are, each one different, the same style across "
+                    "them) is checked like any other note, however it is "
+                    "worded; it is not unclear or not_visual."
+                ]
+                if media_kind == "image"
+                else []
+            ),
             "- Each check is one observable requirement, written as a statement "
             "that is true when the render is right. Split a note that asks for "
             "several things into several checks.",
@@ -818,11 +844,16 @@ def build_review_request(
     references: Sequence[ReviewReference] = (),
     audio_requested: bool | None = None,
     duration_s: float | None = None,
+    subject_images: int = 1,
 ) -> tuple[str, str]:
     """System and user text for one take's review.
 
     ``duration_s``, when known, tells the reviewer how many one-second
     answers each throughout check takes.
+
+    ``subject_images`` is how many images the render returned, all sent under
+    the subject's key: a prompt that asks for several cutouts gets one image
+    per object, and a check on the set needs every one of them.
 
     ``references`` are the images sent before the render, in that order. What
     the reviewer is told about each is fixed text this server writes, never
@@ -835,6 +866,10 @@ def build_review_request(
         if media_kind == "video"
         else 'For a fail give, in e, k "S" and x, a short description of where '
         'in the image the problem is, such as "lower left, on the bottle cap".'
+        if subject_images == 1
+        else 'For a fail give, in e, k "S" and x, which of the images it is in, '
+        'counted in order, and where in it, such as "the second image, lower '
+        'left, on the bottle cap".'
     )
     system = "\n".join(
         [
@@ -907,6 +942,10 @@ def build_review_request(
     ]
     media_lines.append(
         f'- {SUBJECT_KEY}, called "the {media_kind}": the render under review'
+        if subject_images == 1
+        else f'- {SUBJECT_KEY}, called "the images": the {subject_images} images '
+        "the render returned, sent one after another in the order it returned "
+        "them; review them together as the render"
     )
     user_lines = [
         "Media in this request, by key. Each media part is preceded by a text "
@@ -955,7 +994,7 @@ def parse_time_range(text: Any) -> tuple[float, float] | None:
 # A media key standing alone in prose: S, R1, F1 ... Not inside quotes (a
 # label that reads "S"), not after a dot (U.S.), not a size ("size S").
 _MEDIA_KEY = re.compile(
-    r"(?<![\w\"'\u201c\u2018.])(?<!size )(?:S|([EFLIR])(\d+))"
+    r"(?<![\w\"'\u201c\u2018.])(?<!size )(?:S|([EFLIMR])(\d+))"
     r"(?![\w\"'\u201d\u2019])"
 )
 _KIND_BY_LETTER = {letter: kind for kind, (letter, _, _) in _REFERENCE_KINDS.items()}

@@ -253,6 +253,40 @@ def service_account_credentials() -> tuple[Any, str | None] | None:
         return found
 
 
+# API version every Gemini Developer API client speaks. google-genai 3.0.0
+# moved its default for that backend from v1beta to v1, and v1 serves neither
+# the Nano Banana 3 request fields (imageConfig.background, imageConfig.task,
+# Part.imageMetadata, the 8K size) nor every model this server calls. Named
+# here so an SDK upgrade cannot change the wire version again. Vertex AI
+# clients are unaffected: their default is still v1beta1.
+GEMINI_API_VERSION = "v1beta"
+
+
+def gemini_api_client_kwargs(api_key: str, **extra: Any) -> dict[str, Any]:
+    """Keyword arguments for a Gemini Developer API ``genai.Client``.
+
+    ``vertexai=False`` keeps the client on the Developer API even when
+    GOOGLE_GENAI_USE_VERTEXAI=true is in the environment; without it the SDK
+    treats the key as a Vertex API key. An ``http_options`` in ``extra`` keeps
+    its own fields and gains the pinned API version unless it names one.
+    """
+    from google.genai import types
+
+    http_options = extra.pop("http_options", None)
+    if http_options is None:
+        http_options = types.HttpOptions(api_version=GEMINI_API_VERSION)
+    elif not http_options.api_version:
+        http_options = http_options.model_copy(
+            update={"api_version": GEMINI_API_VERSION}
+        )
+    return {
+        "api_key": api_key,
+        "vertexai": False,
+        "http_options": http_options,
+        **extra,
+    }
+
+
 def vertex_client_kwargs(
     *, cache_credentials: bool = True, **extra: Any
 ) -> dict[str, Any]:

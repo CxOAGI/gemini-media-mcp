@@ -6,7 +6,7 @@ gemini-media-mcp`. Install [uv](https://docs.astral.sh/uv/getting-started/instal
 first. A released wizard pins generated client commands to its own installed
 version. Docker placeholder versions older than the bundled public pin and
 development checkouts use the public fallback in
-`src/client_release.json` (currently 0.1.14); unreleased versions are not fetched
+`src/client_release.json` (currently 0.1.16); unreleased versions are not fetched
 from PyPI. The Claude and Gemini native plugins have their own explicit pins,
 checked against that fallback in CI.
 
@@ -225,7 +225,7 @@ the folder. Restart Gemini CLI and check `/mcp`. Change values with
 
 The extension provides Gemini API images and Omni video. For Vertex, use the
 wizard's `gemini-cli` target instead; do not keep both enabled. The extension
-version is independent of the Python package and currently pins 0.1.14.
+version is independent of the Python package and currently pins 0.1.16.
 The [extension schema and settings behavior](https://geminicli.com/docs/extensions/reference/)
 are documented upstream.
 

@@ -47,7 +47,7 @@ It resets the user-scope plugin through Claude's native uninstall/reinstall with
 It stops before changing credentials shared with another installed scope.
 
 Open `/mcp` to check the server connection. First startup downloads Python 3.13
-if needed and the pinned `gemini-media-mcp==0.1.14` package through `uvx`.
+if needed and the pinned `gemini-media-mcp==0.1.16` package through `uvx`.
 Generated media stays in your chosen folder across plugin updates and removal.
 
 See the [full setup, troubleshooting, and update instructions](https://github.com/CxOAGI/gemini-media-mcp#claude-code-plugin).
