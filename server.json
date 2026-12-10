@@ -3,7 +3,7 @@
   "name": "io.github.CxOAGI/gemini-media-mcp",
   "title": "Gemini Media",
   "description": "Plan, generate and edit Gemini images and video, with cost estimates before generation.",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "repository": {
     "url": "https://github.com/CxOAGI/gemini-media-mcp",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "gemini-media-mcp",
-      "version": "0.1.15",
+      "version": "0.1.16",
       "runtimeHint": "uvx",
       "runtimeArguments": [{"type": "named", "name": "--python", "value": "3.13"}],
       "packageArguments": [{"type": "positional", "value": "stdio"}],

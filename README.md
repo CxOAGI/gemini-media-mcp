@@ -7,9 +7,9 @@ Plan, generate, compose, and edit images and video with Gemini image models, Veo
 ## What it does
 
 - **Plan:** `plan_generation` ranks tool and model options for an intent with costs, and generates nothing.
-- **Generate:** images with Gemini, video with Veo 3.1, fast video with Omni.
+- **Generate:** images with Gemini (Nano Banana 3 by default, up to 8K, with transparent backgrounds), video with Veo 3.1, fast video with Omni.
 - **Compose:** storyboards, multi-beat reels, transitions between stills, bridges between clips.
-- **Edit and extend:** conversational video edits, seamless scene extension, loop and extend, and Omni upscaling on Vertex AI.
+- **Edit and extend:** masked image edits, image upscaling to 8K, splitting an image into layers, editable SVG, conversational video edits, seamless scene extension, loop and extend, and Omni upscaling on Vertex AI.
 - **Direct:** optional `director_notes` have Gemini 4 Carbon turn your notes into checks, review each take, and retake on a clear fail.
 - **Cost-aware:** any call runs `dry_run` for a quote; real runs report metered cost and its pricing source.
 
@@ -22,12 +22,12 @@ For other local clients, use the shared setup wizard:
 uv run gemini-media-mcp setup --client codex --write
 ```
 
-**Release status:** the multi-client wizard and `doctor` are new in this
-checkout. Until the next PyPI release, clone this repository and
-run these commands from its root with `uv run`. After release, replace `uv run`
-with `uvx --python 3.13`. Local client adapters and the Claude/Gemini plugins
-currently launch the released server **0.1.14**; they do not depend on unreleased
-runtime changes.
+**Release status:** Nano Banana 3 as the default image model and the
+`upscale_image`, `decompose_image` and `generate_svg` tools arrive in
+**0.1.16**. Until it is on PyPI, clone this repository and run these commands
+from its root with `uv run`; after release, replace `uv run` with
+`uvx --python 3.13`. Local client adapters and the Claude/Gemini plugins launch
+`gemini-media-mcp==0.1.16`, so they cannot start until that release is on PyPI.
 
 The wizard asks for Gemini API or Vertex AI, reuses configured credentials, masks
 API-key entry, and defaults output to `~/gemini-media`. Vertex supports Application
@@ -174,7 +174,7 @@ than command arguments or committed files.
 
 ### Updates and troubleshooting
 
-The plugin currently launches **`gemini-media-mcp==0.1.14`** through `uvx`. The
+The plugin currently launches **`gemini-media-mcp==0.1.16`** through `uvx`. The
 package version is pinned so an unrelated PyPI release does not silently change
 the installed server. Plugin wrapper versions are separate from Python package
 versions. To refresh the marketplace and install its latest plugin version:
@@ -191,7 +191,7 @@ if desired. To remove the plugin, use `claude plugin uninstall gemini-media@cxoa
 - **`uvx` not found:** install uv and restart Claude from an environment whose
   `PATH` includes it. IDEs and GUI apps may have a different `PATH` from a terminal.
 - **First launch is slow:** Python and dependency downloads need network access.
-  Run `uvx --python 3.13 --from gemini-media-mcp==0.1.14 gemini-media-mcp --help`
+  Run `uvx --python 3.13 --from gemini-media-mcp==0.1.16 gemini-media-mcp --help`
   in a terminal to finish the downloads and see installation errors, then reconnect.
 - **Missing credentials or a failed connection:** run `/plugin configure
   gemini-media@cxoagi`, check the mode and output path, and inspect `/mcp` for the
@@ -341,14 +341,14 @@ With notes, the tool:
 2. Renders the take exactly as it would without notes, then has Carbon review it against every check. The reviewer is also shown the images the render was given: always the image being edited and the first and last frames, and the first three of `image_uris` and of `reference_image_uris`. Each is named for what it is, and lists are numbered in your order, so in the notes "reference 1" is `reference_image_uris[0]` (on omni, `<IMAGE_REF_0>` works too) and "input image 1" is `image_uris[0]`. Each take lists what the reviewer was shown under `references_shown`; anything it was not shown is named in a warning, and a check that needs it comes back `unsure`. Each check comes back `pass`, `fail`, `unsure` or `not_applicable`, with where in the image or when in the clip the problem is. Clips are sampled at 4 frames a second. A fail that does not say where counts as `unsure`.
 3. When a check fails and `max_retakes` allows (0 to 2, default 1), renders again with your prompt, unchanged, plus a "Director's notes for this take" list made from the failed checks' fix instructions, and reviews that take. The notes say they win wherever they conflict with your prompt. A check that particular text appears (a headline, a label) is a `text` check carrying the `literal` the notes asked for and, where the notes say it, a `target` such as "the smaller line under the headline". Its fix note is always `<Target> must read exactly: "<literal>"`, written by the server, because a model-written fix puts how to compare the text ("with no trailing period") after it and the next render prints that too; a target that is long, quotes anything, names the text itself or uses a comparison word falls back to "The text". How the text is compared stays in the check, which only the reviewer reads. A text check is not judged by the reviewer but transcribed by it: the reviewer copies out the text it sees, and the server compares that with the literal character for character, with runs of whitespace collapsed and curly quotes straightened; no transcription is `unsure`. Image models tend to add a trailing period to a short line, so write the literal the way the copy is actually set rather than against the model's habit.
 
-It returns the first take that passes, or else the take with the fewest fails (on a clip, then the least time showing them), and says which. A retake can fix one check and break another, so it is never assumed to be better: every take is reviewed, and the take returned can be an earlier one. The top-level `prompt` is always the one you sent; when the returned take is a retake, `effective_prompt` is the text that rendered it. The response's `director` block lists the checks, every take with its prompt, media, verdict, per-check results and costs, `chosen_take`, and `retakes_used`. A retake that never rendered is listed too, with verdict `not_rendered`, its error and its prompt, so the fix notes can be read either way. Each omni take carries its own `interaction_id`, so a retake that was not returned can still be continued or reconciled. `review_attempts` counts the review requests; when it is 2, `retried_after` says why: `quota` (a 429, which is not billed) or `transient` (a server error, which may be, and a warning says so). `cost` covers everything the call billed: every take and every director call. Each take's sidecar manifest records its review under `director_review`, together with your notes, the checks and the director model, so the manifest can be read without the response.
+It returns the first take that passes, or else the take with the fewest fails (on a clip, then the least time showing them), and says which. A retake can fix one check and break another, so it is never assumed to be better: every take is reviewed, and the take returned can be an earlier one. The top-level `prompt` is always the one you sent; when the returned take is a retake, `effective_prompt` is the text that rendered it. The response's `director` block lists the checks, every take with its prompt, media, verdict, per-check results and costs, `chosen_take`, and `retakes_used`. A retake that never rendered is listed too, with verdict `not_rendered`, its error and its prompt, so the fix notes can be read either way. Each omni take carries its own `interaction_id`, so a retake that was not returned can still be continued or reconciled. A take that returned several images (one per cutout) lists them all in `media_urls`, in order; the reviewer is shown every one, and `media_url` is the last. `review_attempts` counts the review requests; when it is 2, `retried_after` says why: `quota` (a 429, which is not billed), `transient` (a server error, which may be, and a warning says so) or `timeout` (which may be too). `cost` covers everything the call billed: every take and every director call. Each take's sidecar manifest records its review under `director_review`, together with your notes, the checks and the director model, so the manifest can be read without the response.
 
 What holds throughout:
 
 - **No confidence number.** The reviewer is never asked how sure it is, and none is reported. A model's own certainty is not calibrated; the states have to be compared with human labels before a number means anything.
 - **A clip is judged second by second.** A check that must hold for the whole clip (steam throughout, no hands in frame) is a `throughout` check: the reviewer answers `y`, `n` or `?` for each second, and the server decides. Any `n` is a fail with the exact seconds as evidence; any `?`, or a list shorter than the clip, is `unsure`. A clip is judged in whole seconds, its length rounded to the nearest one (a 6.04 s clip is six seconds; an 8.6 s clip is nine, the last covering 8.0–8.6 s), so a gap shorter than a second fails that whole second.
 - **The media cannot steer its own retake.** Text inside a render is assessed, never followed, and retake notes are built only from the fix instructions derived from your notes plus time ranges, never from what the reviewer wrote about the media.
-- **The render always lands.** A review that hits a 429 or a server error is retried once after a short wait, if its time budget allows. The call that turns notes into checks is also retried once after a timeout (`derive_attempts`, `derive_retried_after`); on the video tools only while at least half of `timeout_seconds` stays free for the render. A render the service turns away with a 429 or a server error is tried again after 10 s and then 30 s, or after the wait the 429 asked for, each time only when the time left fits the wait, a render and a review (`render_attempts`, `render_retried_after`, `render_retry_waits`; a retry that cannot fit says `reason: "budget"`). A render that was already submitted is never sent again. Image quotas can allow only a few renders a minute and recover over tens of seconds, so a retake is often refused seconds after the take before it. One that still cannot run (quota, timeout, a safety block, a clip over 14 MB inline) is recorded as `abstained` with a reason, and the take is still returned. An `unsure` review stops instead of paying for a retake.
+- **The render always lands.** A review that hits a 429 or a server error is retried once after a short wait, if its time budget allows. A review that times out is sent once more with a fresh timeout, on the video tools only if it fits in what is left of `timeout_seconds` (`review_attempts`, `retried_after`, or `retry_skipped` when it would not fit); the request that timed out may still bill, and a warning says so. The call that turns notes into checks is also retried once after a timeout (`derive_attempts`, `derive_retried_after`); on the video tools only while at least half of `timeout_seconds` stays free for the render. A render the service turns away with a 429 or a server error is tried again after 10 s and then 30 s, or after the wait the 429 asked for, each time only when the time left fits the wait, a render and a review (`render_attempts`, `render_retried_after`, `render_retry_waits`; a retry that cannot fit says `reason: "budget"`). A render that was already submitted is never sent again. Image quotas can allow only a few renders a minute and recover over tens of seconds, so a retake is often refused seconds after the take before it. One that still cannot run (quota, timeout, a safety block, a clip over 14 MB inline) is recorded as `abstained` with a reason, and the take is still returned. An `unsure` review stops instead of paying for a retake.
 - **No judgments about people.** Checks never assess a person's identity, likeness, age, sex or gender, race or ethnicity, health, emotion, attractiveness or body.
 
 The kinds of thing a review catches: a line set in capitals when the notes asked for title case, a footer the prompt never mentioned, a size annotation printed on a label, hands entering the frame at 00:01–00:04, a clip with no steam for its first second.
@@ -360,7 +360,7 @@ A `dry_run` with notes quotes the worst case: every take rendered and reviewed, 
 ```json
 {
   "prompt": "A ceramic mug on a walnut table, morning light",
-  "model": "gemini-3.1-flash-image",
+  "model": "gemini-nano-banana-3",
   "director_notes": "The label reads GOLDEN HOUR in serif capitals. No people or hands in the shot. The handle faces right.",
   "max_retakes": 1
 }
@@ -388,6 +388,8 @@ A transition between two frames is planned up to 10s, the longest any model inte
 
 With a `previous_interaction_id`, the plan continues the interaction on the model this server recorded for it, set as `omni_model` in the route's `params`. With no record, `omni_model` is left out, so the tool continues on whichever model made the interaction. An extension asks for the seconds requested: `extend this by 6 seconds` is one 6s turn (`duration_seconds=6`), not the 10s default. A runtime total (`make this 20 seconds long`) is measured against the clip's recorded length, and the route's quote is priced from that length, as `extend_video_omni`'s own quote is. An interaction recorded on the retired `gemini-omni-1.1-flash` plans no routes: the `interaction_model_retired` conflict names the tool to pass the clip it saved to as `input_video_uri` instead (`generate_video_omni` for an edit, `extend_video_omni` for an extension, `upscale_video_omni` for an upscale). On Vertex AI, any Omni route whose output is large carries the [inline-delivery warning](#large-outputs-on-vertex-ai) as a caveat, unless `wants_gcs_output` is set. A route the tool would refuse is not planned: a recorded clip over 15s to edit or upscale, a clip already at the Gemini API's 30s extension ceiling, more than 6 reference images, or more than 2 images on a Vertex AI edit each come back as a conflict that says what to change. With 4 to 6 reference images only the Omni route is planned: Veo takes 3 and would send only the first 3.
 
+An image brief is planned on `gemini-nano-banana-3` unless something in it points elsewhere: a cheap or draft brief goes to `gemini-3.1-flash-lite-image`, and legible text or `budget="best"` to `gemini-3-pro-image`. A poster counts as text when the brief names its words (`a poster that says SALE`, `a movie poster titled Night Train`, `with the headline ...`); `a poster of a cat` does not. Work that only Nano Banana 3 does is planned on it alone, with every other model listed under `rejected` and the reason: `8K`, a transparent background (`a game icon with a transparent background` plans `generate_image` with `background="transparent"`), an upscale of an existing image (`upscale_image`), splitting an image into layers (`decompose_image`) and an SVG (`generate_svg`). A brief that makes a new picture and then upscales or splits it (`a poster of a cat, then upscale it to 8K`, `a logo in editable layers`) is planned as two workflow steps: `generate_image`, then the tool that takes its output. Before an upscale the picture is rendered at 1K, or at 2K when the upscale is to 8K; before a layer split it is rendered at the size the brief asks for, up to 4K, the largest picture the server takes back as an input. The render's prompt is everything before the task, less the words that join the two (`then`, `and then`, `After that,`), so a description keeps its own commas and `and`. A brief about a picture you already have (`upscale my photo`, `I have a render of my kitchen and want to upscale it`) is planned as the tool alone. The planner reads this from the wording, so each plan says which reading it took and how to get the other: a note on the two-step plan, a caveat on the one-step route. Sentences after the task go into the render's prompt; words after it in the same sentence (`... to 4K with a transparent background`) are not in the prompt, and a note quotes them. A task the brief declines (`a poster of a cat, don't upscale it`) is not planned, and a note says so. `8K` is planned when it is asked for as a size (`in 8K`, `an 8K wallpaper`), and a note names the words it was read from. An `8k` among comma-separated quality tags (`sharp focus, 8k resolution, masterpiece`) or on a device (`shot on an 8K RED camera`) counts as wanting high resolution, which plans 2K, and a note says to set `image_size="8K"` if 8K was meant. Text in quotation marks is what the picture says, so `a poster with the text 'UPSCALE'` plans a poster, `an SVG icon with the word "video"` plans an SVG, not a clip, and `keep the text "8K"` names no upscale size. A layer count in the brief (`split the photo into 6 layers`) is planned as `layer_count` and quoted at that many layers. A task word that describes the subject (`an upscale restaurant`, `hair cut into layers`) plans no task, and a note says how it was read. When one brief names two of these tasks, the plan covers one and a note names the other. The deprecated `gemini-3.1-flash-image` is still offered, last, with a caveat saying so; pin it and it is the plan.
+
 > Capability beats budget by design. Ask for legible text on a `cheap` budget and it still recommends `gemini-3-pro-image`: a cheap image that fails the brief isn't cheap.
 
 ### generate_storyboard
@@ -409,50 +411,118 @@ Two artifacts come back, because MCP clients render inline images but do not exe
 
 ### generate_image
 
-Generate images using Gemini image models.
+Generate and edit images using Gemini image models.
 
 **Parameters:**
 - `prompt` (required): Text description of the image
 - `model` (required — there is no default; name one explicitly): Pick by use case.
-  **GA (stable) — preferred in production:**
-  - `gemini-3.1-flash-image` (Nano Banana 2) — the general-purpose choice; fast, up to 4K output, up to 14 reference images
-  - `gemini-3-pro-image` (Nano Banana Pro) — 4K, reasoning, `thought_signature` for multi-turn editing
-  - `gemini-3.1-flash-lite-image` — cheapest, but **1K output only** (2K/4K are unsupported)
+  **GA (stable):**
+  - `gemini-nano-banana-3` (Nano Banana 3) — the general-purpose choice and this server's default wherever one applies (`generate_storyboard`, `plan_generation`): 1K to 8K, up to 14 reference images, and the only model with transparent backgrounds and masked edits
+  - `gemini-3-pro-image` (Nano Banana Pro) — reasoning and the most reliable text rendering, up to 4K, `thought_signature` for multi-turn editing
+  - `gemini-3.1-flash-lite-image` — cheapest and fastest, but **1K output only**
+  - `gemini-nano-banana-2.1` (Nano Banana 2.1) — Nano Banana 3's predecessor at the same price, up to 4K
+
+  **Deprecated, still served:** `gemini-3.1-flash-image` (Nano Banana 2, the previous default). Google deprecated it on 2026-10-06 with no shutdown date and recommends `gemini-nano-banana-3`. A request for it runs on it, unchanged, and carries a notice under `warnings`. It bills twice what Nano Banana 3 does at 1K and 2K.
+
+  | Per image | 1K | 2K | 4K | 8K |
+  |---|---|---|---|---|
+  | `gemini-nano-banana-3` | $0.0336 | $0.0504 | $0.1134 | $0.3402 |
+  | `gemini-nano-banana-2.1` | $0.0336 | $0.0504 | $0.1134 | — |
+  | `gemini-3.1-flash-lite-image` | $0.0336 | — | — | — |
+  | `gemini-3.1-flash-image` | $0.0672 | $0.1008 | $0.1512 | — |
+  | `gemini-3-pro-image` | $0.1344 | $0.1344 | $0.24 | — |
+
+  These are the output image alone, as a `dry_run` quotes it. Input tokens and the model's reasoning are metered on top: a plain 1K render on Nano Banana 3 measured $0.038 and $0.041, and a masked edit $0.045, on 2026-12-08 and 09.
 
   > **Retired IDs are rerouted, not failed.** The models below no longer exist (or are about to). Requesting one still returns an image: the server substitutes the replacement Google published rather than letting the call 404. They are accepted only as compatibility aliases — request a GA model directly.
   >
   > | Retired ID | Gone since | Served by |
   > |---|---|---|
   > | `gemini-3-pro-image-preview` | 2026-06-25 | `gemini-3-pro-image` |
-  > | `gemini-3.1-flash-image-preview` | 2026-06-25 | `gemini-3.1-flash-image` |
-  > | `imagen-3.0-generate-002` | 2025-11-10 | `gemini-3.1-flash-image` |
-  > | `imagen-3.0-capability-001`, `imagen-3.0-capability-002`, `imagen-3.0-fast-generate-001`, `imagen-3.0-generate-001`, `imagen-4.0-fast-generate-001`, `imagen-4.0-generate-001` | 2026-08-17 | `gemini-3.1-flash-image` |
-  > | `imagen-4.0-ultra-generate-001` | 2026-08-17 | `gemini-3-pro-image` |
-  > | `gemini-2.5-flash-image` | 2026-10-02 (scheduled) | `gemini-3.1-flash-image` |
+  > | `gemini-3.1-flash-image-preview` | 2026-06-25 | `gemini-nano-banana-3` |
+  > | `imagen-3.0-generate-002` | 2025-11-10 | `gemini-nano-banana-3` |
+  > | `imagen-3.0-capability-001`, `imagen-3.0-capability-002`, `imagen-3.0-fast-generate-001`, `imagen-3.0-generate-001`, `imagen-4.0-fast-generate-001`, `imagen-4.0-generate-001`, `imagen-4.0-ultra-generate-001` | 2026-08-17 | `gemini-nano-banana-3` |
+  > | `gemini-2.5-flash-image` | 2027-03-15 (scheduled) | `gemini-3.1-flash-lite-image` |
   >
-  > Imagen Ultra is the top Imagen tier, so it reroutes to the top Gemini image model rather than dropping to flash — **`gemini-3-pro-image` is billed at a materially higher rate than `gemini-3.1-flash-image`**. Price the call with `dry_run` before running it.
+  > The replacements are the ones Google's deprecation table named on 2026-12-08. Two moved that day: Imagen Ultra used to reroute to `gemini-3-pro-image`, and the 3.1 Flash preview alias to `gemini-3.1-flash-image`; both now run on `gemini-nano-banana-3`, which bills less. `gemini-2.5-flash-image` is still served until 2027-03-15 (Google moved the date from 2026-10-02) and reroutes to the Lite model, which like it renders 1K only.
   >
   > Every substitution is announced on three channels so it cannot go unnoticed: a `warnings` entry in the response JSON, an MCP `warning`-level log notification to the client, and a `WARNING` record in the server log.
   >
   > If you hold Provisioned Throughput on a discontinued Imagen model, move that order yourself — Google does not stop it automatically at retirement.
 - `image_uri`: Input image URI for image-to-image generation
 - `image_base64`: Base64 encoded input image
-- `aspect_ratio`: Output aspect ratio (e.g. `1:1`, `16:9`, `9:16`)
-- `person_generation`: Policy for generating people — `dont_allow`, `allow_adult`, or `allow_all` (some regions restrict these values)
-- `dry_run`: Return only the cost estimate and the resolved model/parameters — generates nothing, free and instant
-- `director_notes`, `max_retakes`: Have the [virtual director](#virtual-director) check the image against your notes and retake on a fail
-
-Every real run reports `usage` (the token counts the API metered) and `cost` derived from them, and writes both into the sidecar manifest. A dry run prices **the call that would actually be issued**: ask for `imagen-4.0-generate-001` at 4K and it quotes `gemini-3.1-flash-image`; ask `gemini-3.1-flash-lite-image` for 4K and it quotes its 1K default and tells you why.
-
-**Gemini 3.x Image Parameters** (for `gemini-3-pro-image`, `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image`):
 - `reference_image_uris`: List of up to 14 reference image URIs for multi-image composition
   - Up to 6 object images for high-fidelity inclusion
   - Up to 5 human images for character consistency across scenes
-- `image_size`: Output resolution (`1K`, `2K`, `4K`) - must use uppercase K.
-  `gemini-3.1-flash-lite-image` supports `1K` only; asking it for `2K`/`4K` drops the
-  parameter and returns a warning rather than failing the request.
+- `image_size`: Output resolution (`1K`, `2K`, `4K`, `8K`) - must use uppercase K.
+  `8K` is `gemini-nano-banana-3` only, and `gemini-3.1-flash-lite-image` supports `1K` only; asking a model for a size it
+  cannot produce drops the parameter and returns a warning rather than failing the request.
+  An 8K render is about 67 megapixels and takes minutes. It is larger than this server takes back as an input, so to edit or animate a picture, work at 4K or below and call `upscale_image` last. For the same reason `8K` cannot be combined with `director_notes`: the director could not open the take to review it, so the call is refused before anything is sent.
+- `aspect_ratio`: Output aspect ratio (e.g. `1:1`, `16:9`, `9:16`)
+- `background` (`gemini-nano-banana-3` only): `transparent` returns an RGBA PNG with a real alpha channel, `opaque` forces a filled background, `auto` (default) lets the model decide. Describe the subject only: naming a white, black or checkerboard background in the prompt paints it into the picture. Asking another model for `transparent` is refused before anything is sent, because it would return, and bill, an opaque image.
+- `mask_uri` (`gemini-nano-banana-3` only): a PNG the same pixel size as `image_uri`, white where the edit may paint and black where the image stays. The prompt describes what goes in the white area. The image and mask are sent byte for byte, so the image must be a fully opaque PNG, JPEG or WEBP of 512x512 to 2048x2048 pixels in area and at most 8:1. That, and a mask that is not a PNG, is another size, or has no white pixel, is refused before anything is sent, as are the image, the mask and any references together over 20 MB on the Gemini API (100 MB on Vertex AI). The edit comes back the size of the image it edits and bills at that size, 1K up to 1024x1024 in area and 2K above: `image_size` `4K` or `8K` is refused beside a mask, and `1K`, `2K` and `aspect_ratio` are ignored. A dry run applies the same checks to whichever files are local or base64, and leaves a remote one to the render; with the image remote it quotes 2K, the most a masked edit can bill. With `director_notes`, the reviewer is shown the mask too. The result is a new encoding of the whole image, so the kept area matches the original closely but not bit for bit.
+- `thinking_level`: `minimal`, `medium` or `high`. The Nano Banana models take all three and default to `medium`; the 3.1 Flash models take `minimal` and `high`; `gemini-3-pro-image` takes none. A level the model does not take is left out, with a warning. Higher is slower and bills more reasoning tokens.
 - `media_resolution`: Input image processing quality (`MEDIA_RESOLUTION_LOW`, `MEDIA_RESOLUTION_MEDIUM`, `MEDIA_RESOLUTION_HIGH`)
-- `thought_signature_url`: For multi-turn editing workflows — pass back the `thought_signature_url` from a previous response to continue editing the same image. (The parameter is the file URL; passing a `thought_signature` key is silently ignored by MCP.)
+- `person_generation`: Policy for generating people — `dont_allow`, `allow_adult`, or `allow_all` (some regions restrict these values)
+- `thought_signature_url`: For multi-turn editing workflows — pass back the `thought_signature_url` from a previous response to continue editing the same image. (The parameter is the file URL; passing a `thought_signature` key is silently ignored by MCP.) Continue on the model that made it: a signature does not carry across models.
+- `dry_run`: Return only the cost estimate and the resolved model/parameters — generates nothing, free and instant
+- `director_notes`, `max_retakes`: Have the [virtual director](#virtual-director) check the image against your notes and retake on a fail
+
+Every real run reports `usage` (the token counts the API metered) and `cost` derived from them, and writes both into the sidecar manifest. A dry run prices **the call that would actually be issued**: ask for `imagen-4.0-generate-001` at 4K and it quotes `gemini-nano-banana-3`; ask `gemini-3.1-flash-lite-image` for 4K and it quotes its 1K default and tells you why.
+
+**What comes back.** `gemini-nano-banana-3` returns an opaque image as JPEG and a transparent one as PNG; the saved file's extension follows the bytes. When the model returns more than one image, every one is saved and billed, and the response lists them in order under `images` with a preview of each; `image_url` is the last. Previews show transparency as a grey checkerboard.
+
+**Prompt-only work on `gemini-nano-banana-3`.** These need no parameter beyond the ones named:
+- **Cutouts:** pass the photo as `image_uri` with `background="transparent"` and ask for the object: `Extract only the red espresso machine onto a transparent background, at its original position and scale.` Ask for several objects and each comes back as its own image.
+- **Depth, surface-normal and segmentation maps:** pass the photo and describe the colour coding: `A metric depth map of this image, black at 0 m to white at infinity.` Maps come back as JPEG.
+
+### upscale_image
+
+Upscale 1 to 14 existing images to 2K, 4K or 8K on `gemini-nano-banana-3`. The picture is kept: same composition, same aspect ratio, more detail. There is no prompt.
+
+**Parameters:**
+- `image_uris` (required): the images to upscale, 1 to 14. They are sent byte for byte, not downscaled first as `generate_image`'s inputs are.
+- `image_size`: `2K` (default), `4K` or `8K`
+- `dry_run`: quote the call and send nothing
+
+Checked before anything is sent, and by a dry run for local files: PNG, JPEG or WEBP (other formats are refused, not converted); each side 16 to 16,384 px, at most 8192x8192 px in all, an aspect ratio between 1:8 and 8:1; and for `8K` a 2K-tier input, more than about 2.1 megapixels (over about 1450x1450) or a long side of 4,096 px. To take a smaller image to 8K, upscale it to 2K first and upscale that result. One call carries at most 20 MB of images on the Gemini API, its documented limit for inline images, and 100 MB on Vertex AI; split a larger job into several calls.
+
+One upscaled image comes back per input, in order, each with its `source_uri` and its own sidecar manifest. Every result comes back in one response, which holds 65,536 output tokens, so at most 5 images fit in one `8K` call; more is refused before anything is sent. Billing follows the size each image comes back at, capped at the size asked for: a 512x512 image upscaled with `4K` comes back 2048x2048 and bills at the 2K rate. Each image sent also bills 1,120 input tokens ($0.00168). A dry run quotes the size asked for plus those input tokens, the most each image can cost. Measured on 2026-12-08: a 1152x864 JPEG to `2K` came back 2304x1728 in 9 seconds for $0.0504.
+
+### decompose_image
+
+Split an image into 3 to 6 stacked layers on `gemini-nano-banana-3`. Layer 0 is the background with the foreground removed and painted in; each layer above it is one element alone on a transparent canvas the size of the whole image, where it was. Stack them back to front and the picture is rebuilt, so one element can be moved, restyled or swapped without touching the rest.
+
+**Parameters:**
+- `image_uri` or `image_base64` (one is required): the image to split
+- `layers`: what each foreground layer holds, back to front: `["the torii gate", "the cat and the stone lantern", "the KYOTO title lettering"]`. 2 to 5 entries; the background is added. Naming the layers separates them far more cleanly than a count.
+- `layer_count`: 3 to 6 layers in all, when `layers` is not given (default 4)
+- `image_size`: size of every layer, `1K` (default) to `8K`. Layers come back at this size, not at the source's. Every layer comes back in one response, which holds 65,536 output tokens, so at most 5 layers fit at `8K`; 6 is refused before anything is sent.
+- `aspect_ratio`: leave unset. The source's own shape is matched to the nearest ratio the model renders, which is what keeps the layers registered; a source more than 2% from all of them is reported under `warnings`.
+- `thinking_level`: `high` for dense layouts and overlapping elements
+- `dry_run`: quote the call and send nothing
+
+Returns `layers` (each with `index`, `role`, `description`, `image_url`, size and a sidecar manifest), `composite_url` (the layers stacked back together, to compare with the source; left out, with a warning, when the layers are too large to stack, as 8K layers are), the `prompt` that was sent, `cost` and `usage`. The background comes back as JPEG and the foreground layers as PNG. **Every layer bills as an image**: three 1K layers measured $0.12 to $0.14 on 2026-12-08, and a dry run quotes the layers asked for. The call is slow: that same split took 35 seconds once and 167 seconds another time, so allow several minutes. The model does not always return the count asked for; a different count is reported under `warnings`.
+
+Layers are raster images, so text in a layer is pixels. For editable text and shapes use `generate_svg`.
+
+### generate_svg
+
+Draw an editable, layered SVG on `gemini-nano-banana-3`: wording as live `<text>` elements and artwork in named `<g>` groups, in one file, with a flattened PNG preview beside it. Give an image as well to have it redrawn as vector artwork.
+
+**Parameters:**
+- `prompt` (required): what to draw, with any exact wording in quotes
+- `image_uri` or `image_base64`: an image to redraw as vector artwork
+- `aspect_ratio`, `image_size`: shape and canvas size. An SVG is drawn at `2K` when `image_size` is unset; `4K` and `8K` enlarge only the PNG preview, and raster layers inside the SVG are drawn at 2K at most.
+- `thinking_level`: `minimal` is markedly faster and cheaper, and suits simple icons
+- `dry_run`: quote the call and send nothing
+
+Returns `svg_url` (the editable file), `image_url` (the PNG preview), `cost`, `usage` and a sidecar manifest beside the SVG.
+
+- **Cost.** The PNG preview is free. What bills is each raster layer the model draws into the SVG, as an image at the size asked for up to 2K, and the markup and the model's reasoning, as text; a pure-vector SVG has no raster layer. Measured on 2026-12-08: a poster with one raster layer billed $0.13 in 53 seconds, and a flat icon redrawn from an image as paths at `thinking_level="minimal"` $0.07 in 27 seconds. None of that is known before the call, so a dry run quotes only the image sent to be redrawn ($0.00168, or nothing for a prompt alone), says so, and gives the price of one raster layer.
+- **Fonts.** The text is usually set in a web font the SVG loads from `fonts.googleapis.com`. Offline, or in an editor that does not fetch, it falls back to another font. The response names every host the file loads from under `warnings`.
+- **What is vector.** The wording is live text. The artwork in a group is often an embedded raster image, not vector paths, which makes the file large. Drawn from a prompt, an icon measured 1.2 MB and a poster 2.9 MB, and a logo whose two artwork layers came back as raster images, with no vector paths at all, 12.6 MB; an icon redrawn from an image came back as 9 KB of paths.
+- **Opening it.** The file is written as the model returned it. If it contains a script, an event handler or a `<foreignObject>`, the response says so under `warnings`.
 
 ### generate_video
 
@@ -511,7 +581,7 @@ Generate video with **`gemini-omni-1.2-flash`**, the default for Omni, drafts an
 - `omni_model`: `gemini-omni-1.2-flash` unless set; naming the retired `gemini-omni-1.1-flash` runs on 1.2 (see [Retired: gemini-omni-1.1-flash](#retired-gemini-omni-11-flash)). Left unset with a `previous_interaction_id`, it is the model this server recorded for that interaction. Naming a model other than the recorded one is refused, since an interaction cannot change models; the error gives the two ways out (leave `omni_model` unset, or pass the saved video as `input_video_uri` to start a new interaction). `edit_video` and `extend_video_omni` follow the same rule.
 - `omni_backend`: `auto`, `vertex`, or `gemini_api`. Auto prefers a configured Gemini API key; `OMNI_BACKEND=vertex` keeps requests on Vertex.
 - `output_gcs_uri`: deliver to an allowed Cloud Storage bucket on Vertex; on the Gemini API it is ignored with a warning. Vertex AI treats the URI as a prefix and writes the video to a new object under it (`gs://bucket/clips/fox.mp4` gives `gs://bucket/clips/fox.mp4/<number>.mp4`), so pass a prefix ending in `/`; a URI ending in a file name gets a warning. The response's `video_url` names the object written, and the server downloads it once (up to the 50 MB fetch cap) to measure its length and resolution. A render above 720p, an extension turn, an edit (which can run 15s), or any other output over 10s can exceed the 4 MB inline response limit the Gemini API reference gives, so the Gemini API requests it as a Google-hosted URI rather than inline, and it is downloaded here automatically. See [Large outputs on Vertex AI](#large-outputs-on-vertex-ai) for what Vertex does without `output_gcs_uri`.
-- `dry_run=true` validates and quotes without rendering; `timeout_seconds` (default 210) covers the whole interaction. A render still running when it runs out keeps rendering and bills: the error names its `interaction_id`, and [get_omni_interaction](#get_omni_interaction) collects it. google-genai sends a request refused with 408 or 429 again within a few seconds. One still refused with 429 started nothing, so it is sent again after the wait the refusal asks for (else 10s, then 20s), at most twice, and only while the deadline leaves a render's worth of time; the response warns when it was, and a failure reports `quota_retries`. A create that fails with a server error is never sent again, since the service may already have started the render and a second request would bill a second one (google-genai would resend it 3 times by default). A status check that fails with a 429, a server error or a dropped connection is read again, up to 3 times in a row.
+- `dry_run=true` validates and quotes without rendering; `timeout_seconds` (default 210) covers the whole interaction. A render still running when it runs out keeps rendering and bills: the error names its `interaction_id`, and [get_omni_interaction](#get_omni_interaction) collects it. google-genai sends a request refused with 408 or 429 again within a few seconds. One still refused with 429 started nothing, so it is sent again after the wait the refusal asks for (else 10s, then 20s), at most twice, and only while the deadline leaves a render's worth of time; the response warns when it was, and a failure reports `quota_retries`. A create that fails with a server error is never sent again, since the service may already have started the render and a second request would bill a second one (google-genai would resend it 4 times by default). A status check that fails with a 429, a server error or a dropped connection is read again, up to 3 times in a row.
 - `director_notes`, `max_retakes`: have the [virtual director](#virtual-director) check the clip against your notes and retake on a fail. Each retake renders from your inputs again; it is not a conversational edit of the take before it.
 
 Direct continuous camera movement, reference consistency, dialogue, speaker assignments, music and sound effects in the prompt. The model generates native synchronized audio. **Audio uploads, audio references and voice editing are unsupported by the current API**, even though launch demos show voice-conditioned examples.

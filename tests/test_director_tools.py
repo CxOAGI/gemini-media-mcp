@@ -155,7 +155,7 @@ class _Harness:
         from src.__main__ import generate_image
 
         kwargs.setdefault("prompt", "A mug on a wooden table")
-        kwargs.setdefault("model", "gemini-3.1-flash-image")
+        kwargs.setdefault("model", "gemini-nano-banana-3")
         result = await generate_image(ctx=self.ctx, **kwargs)
         text = next(item for item in result if hasattr(item, "text"))
         return json.loads(text.text)
@@ -739,6 +739,58 @@ async def test_a_review_that_cannot_finish_before_the_deadline_is_skipped(
     assert payload["video_url"].endswith("take-1.mp4")
 
 
+@pytest.mark.parametrize(
+    ("render_seconds", "review_calls"),
+    # 600 s in all. After a 100 s render the review times out at 240 s and
+    # 260 s are left, so it is sent again; after 340 s only 20 s are left.
+    [(100.0, 2), (340.0, 1)],
+)
+@pytest.mark.asyncio
+@pytest.mark.timeout(30.0)
+async def test_a_review_that_times_out_is_sent_again_only_within_the_deadline(
+    render_seconds: float,
+    review_calls: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.__main__ import generate_video
+
+    clock = _Clock()
+    replies: list[Any] = [_response(DERIVED), "timeout", PASSED]
+
+    def reviewer_answers(*_args: Any, **_kwargs: Any) -> Any:
+        reply = replies.pop(0)
+        if reply == "timeout":
+            clock.now += 240.0
+            raise _REVIEW_TIMEOUT
+        return reply
+
+    ctx, reviewer, prompts = _video_harness(
+        tmp_path, monkeypatch, [], clock=clock, render_seconds=render_seconds
+    )
+    reviewer.models.generate_content.side_effect = reviewer_answers
+    payload = json.loads(
+        await generate_video(
+            ctx=ctx,
+            prompt="A mug turning",
+            model="veo-3.1-fast-generate-001",
+            duration_seconds=4.0,
+            timeout_seconds=600.0,
+            director_notes=NOTES,
+        )
+    )
+    take = payload["director"]["takes"][0]
+    # The derive call, then the reviews.
+    assert reviewer.models.generate_content.call_count == 1 + review_calls
+    assert take["review_attempts"] == review_calls
+    if review_calls == 1:
+        assert payload["director"]["reason"] == "timeout"
+        assert "a retry needs 20s" in take["retry_skipped"]
+    else:
+        assert payload["director"]["status"] == "passed"
+    assert len(prompts) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(30.0)
 async def test_a_retake_that_would_overrun_the_deadline_is_not_started(
@@ -1132,6 +1184,54 @@ async def test_a_review_that_hits_a_429_once_is_retried_and_counts(
     # Why it took two: a 429 is refused unbilled, so there is no warning.
     assert block["takes"][0]["retried_after"] == ["quota"]
     assert not payload.get("warnings")
+
+
+_REVIEW_TIMEOUT = genai_errors.ServerError(
+    504, {"error": {"message": "DEADLINE_EXCEEDED"}}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10.0)
+async def test_a_review_that_times_out_is_sent_once_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timed-out review abstained at once, while a timed-out render or
+    derive call is tried again, and a take never reviewed can be neither
+    passed nor retaken."""
+    harness = _Harness(
+        tmp_path, monkeypatch, _response(DERIVED), _REVIEW_TIMEOUT, PASSED
+    )
+    payload = await harness.run(director_notes=NOTES)
+    block = payload["director"]
+    assert block["status"] == "passed"
+    assert block["takes"][0]["review_attempts"] == 2
+    assert block["takes"][0]["retried_after"] == ["timeout"]
+    # The request that timed out may still have billed.
+    from src.__main__ import _DIRECTOR_UNREPORTED_WARNING
+
+    assert _DIRECTOR_UNREPORTED_WARNING in payload["warnings"]
+    assert len(harness.prompts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10.0)
+async def test_a_review_that_times_out_twice_abstains_without_a_retake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _Harness(
+        tmp_path,
+        monkeypatch,
+        _response(DERIVED),
+        _REVIEW_TIMEOUT,
+        _REVIEW_TIMEOUT,
+    )
+    payload = await harness.run(director_notes=NOTES)
+    block = payload["director"]
+    assert (block["status"], block["reason"]) == ("abstained", "timeout")
+    assert block["takes"][0]["review_attempts"] == 2
+    assert len(harness.director_calls) == 3
+    assert len(harness.prompts) == 1
 
 
 @pytest.mark.asyncio
@@ -2760,3 +2860,85 @@ async def test_a_derive_retry_never_takes_the_renders_half_of_the_deadline(
         assert (block["status"], block["reason"]) == ("abstained", "timeout")
         assert "less than half of it for the render" in block["derive_retry_skipped"]
         assert "video_url" in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10.0)
+async def test_every_image_a_take_returns_is_reviewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Several cutouts come back as one image each, and image_url is the
+    last. Reviewing that one alone, a check on the set passed or failed on
+    images the reviewer never saw."""
+    harness = _Harness(tmp_path, monkeypatch, _response(DERIVED), PASSED)
+    colors = ("red", "green", "blue")
+
+    async def several(**kwargs: Any) -> dict[str, Any]:
+        harness.prompts.append(kwargs["prompt"])
+        images = []
+        for index, color in enumerate(colors):
+            path = harness.images_dir / f"take-{len(harness.prompts)}_{index}.png"
+            path.write_bytes(_png(color))
+            images.append({"image_url": f"file://{path}", "mime_type": "image/png"})
+        return {
+            "message": "Image generated successfully",
+            "image_url": images[-1]["image_url"],
+            "images": images,
+            "prompt": kwargs["prompt"],
+            "model": kwargs["model"],
+        }
+
+    monkeypatch.setattr("src.__main__.generate_image_impl", several)
+    payload = await harness.run(director_notes=NOTES)
+    # The take lists every image it was judged on, not only the last.
+    take = payload["director"]["takes"][0]
+    assert [Path(url).name for url in take["media_urls"]] == [
+        "take-1_0.png",
+        "take-1_1.png",
+        "take-1_2.png",
+    ]
+    assert take["media_url"] == take["media_urls"][-1]
+    parts = harness.director_calls[1].kwargs["contents"][0].parts
+    after = parts[[p.text for p in parts].index("Media S:") + 1 : -1]
+    shown = [Image.open(BytesIO(p.inline_data.data)).getpixel((0, 0)) for p in after]
+    assert shown == [(255, 0, 0), (0, 128, 0), (0, 0, 255)]
+    assert '- S, called "the images": the 3 images the render returned' in (
+        parts[-1].text
+    )
+    system = harness.director_calls[1].kwargs["config"].system_instruction
+    assert "which of the images it is in" in str(system)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10.0)
+async def test_the_reviewer_of_a_masked_edit_is_shown_the_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A check about the edited region cannot be judged without the region."""
+    source = tmp_path / "photo.png"
+    source.write_bytes(_encode_png(Image.new("RGB", (640, 480), "white")))
+    mask = tmp_path / "mask.png"
+    painted = Image.new("L", (640, 480), 0)
+    painted.paste(255, (100, 100, 300, 300))
+    mask.write_bytes(_encode_png(painted))
+    harness = _Harness(tmp_path, monkeypatch, _response(DERIVED), PASSED)
+    payload = await harness.run(
+        director_notes=NOTES,
+        image_uri=f"file://{source}",
+        mask_uri=f"file://{mask}",
+    )
+    parts = harness.director_calls[1].kwargs["contents"][0].parts
+    assert _labels(parts) == ["Media E1:", "Media M1:", "Media S:"]
+    assert '- M1, called "the mask": the mask the edit was confined to' in (
+        parts[-1].text
+    )
+    assert payload["director"]["takes"][0]["references_shown"] == [
+        "the source image (image_uri)",
+        "the mask (mask_uri)",
+    ]
+
+
+def _encode_png(image: Image.Image) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()

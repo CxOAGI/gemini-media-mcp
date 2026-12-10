@@ -20,9 +20,13 @@ dependencies = [
     # FastMCP moved out of this import path in MCP 2.x. Keep the published
     # package on the compatible SDK until the server is migrated.
     "mcp>=1.23.1,<2",
-    # 2.31.0 is the first release with GenerateContentConfig.automatic_continuation,
-    # which image.py sets to keep one billed request per render.
-    "google-genai>=2.31.0",
+    # 3.8.0 is the first release with ImageConfig.background, ImageConfig.task
+    # and Part.image_metadata, which the Nano Banana 3 tools send. (2.31.0
+    # added GenerateContentConfig.automatic_continuation, which image.py sets
+    # to keep one billed request per render.)
+    # Bounded below the next major: 3.x already warns that the Veo tools'
+    # generate_videos(prompt=, image=, video=) arguments go away in one.
+    "google-genai>=3.8.0,<4",
     "pillow>=12.0.0",
     "aiohttp>=3.13.2",
     "google-cloud-storage>=3.6.0",
@@ -51,6 +55,10 @@ version-file = "src/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src"]
+
+[tool.hatch.build.targets.sdist]
+# Pictures for the GitHub pages, not for anyone building the package.
+exclude = ["docs/images"]
 
 [dependency-groups]
 dev = [

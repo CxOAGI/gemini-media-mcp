@@ -38,7 +38,7 @@ than we would like):
   automatically.
 * **Free tier.** There is none for any model in this module: the Gemini
   Developer API pricing page lists "Not available" in the free-tier column
-  for all three image models and the omni models, and Veo runs only on
+  for every image model and the omni models, and Veo runs only on
   Vertex AI, which has no free tier. So a paid-tier price is
   always the right price here, and there is no free-tier branch to model.
 * **Audio.** The Veo rates here are the "Video + Audio generation" rows.
@@ -82,8 +82,10 @@ from typing import Any, get_args
 from .image import (
     _MODEL_SHUTDOWNS,
     _SUPERSEDED_DEFAULT_TARGET,
+    NANO_BANANA_3_OUTPUT_TOKENS,
     ImageModel,
     RetiredImageModel,
+    svg_layer_size,
 )
 from .omni import (
     OMNI_1_2_MODEL,
@@ -121,6 +123,12 @@ PRICING_AS_OF = "2026-10-26"
 # Developer API pricing page when the model launched (the record's
 # source_note: "Omni 1.2 rates verified November 6, 2026").
 _OMNI_1_2_PRICING_AS_OF = "2026-11-06"
+
+# gemini-nano-banana-3's rates, read on both pricing pages the day it
+# launched, and gemini-nano-banana-2.1's, read beside them. (2.1 launched on
+# 2026-10-06, before the last full re-read, but its rows were not added
+# then.)
+_NANO_BANANA_PRICING_AS_OF = "2026-12-08"
 
 # Upscaling runs on Vertex AI only, yet its rates were read on the Gemini
 # Developer API page, so the source alone does not say whether they hold
@@ -180,7 +188,7 @@ class CostEstimate:
         unit: The billing unit the figure is built from — "image",
             "second-of-video", "token", or "mixed" for an aggregate.
         detail: Human-readable one-liner, e.g.
-            "2 images @ 2K on gemini-3.1-flash-image".
+            "2 images @ 2K on gemini-nano-banana-3".
         breakdown: Component values. Keys ending in ``_usd`` are dollars, keys
             ending in ``_tokens`` are token counts, and ``seconds`` /
             ``images`` are plain quantities. Never rounded.
@@ -233,6 +241,10 @@ class ImageModelPricing:
         source_note: Optional one-liner about how far ``source`` can be
             trusted for a caller on the other backend; travels onto every
             ``CostEstimate`` priced from this record.
+        as_of: ISO date this record was verified, when it was verified on its
+            own after ``PRICING_AS_OF`` (a model that launched after the last
+            full re-read). ``None`` means ``PRICING_AS_OF``. Travels onto every
+            ``CostEstimate`` priced from this record.
     """
 
     input_usd_per_mtok: float
@@ -243,6 +255,7 @@ class ImageModelPricing:
     default_size: str
     source: str
     source_note: str | None = None
+    as_of: str | None = None
 
     def usd_per_image(self, image_size: str) -> float | None:
         """Return the output cost of one image at ``image_size``, or None."""
@@ -310,7 +323,41 @@ class VideoModelPricing:
 # Image charges 1120 tokens per input image, with output image costs scaling
 # by resolution: 747 tokens ($0.045) for 512 ..., 1120 tokens ($0.067) for
 # 1K ..., 1680 tokens ($0.101) for 2K ..., and 2,520 tokens ($0.15) for 4K".
+#
+# gemini-nano-banana-3 and gemini-nano-banana-2.1 were read on 2026-12-08 from
+# both pages, which agree: $1.50 input, $7.50 text and thinking output and
+# $30.00 image output per 1M tokens, 1120 tokens per input image, and output
+# images of 1120 tokens ($0.0336) at 1K, 1680 ($0.0504) at 2K and 3780
+# ($0.113) at 4K. Nano Banana 3 alone adds 8K at 11340 tokens ($0.3402). The
+# Vertex AI footnote adds: "Each layer in Layer decomposition and SVG Layering
+# features count as separate images."
+_NANO_BANANA_OUTPUT_TOKENS = {
+    size: tokens for size, tokens in NANO_BANANA_3_OUTPUT_TOKENS.items() if size != "8K"
+}
+
 _IMAGE_PRICING: dict[str, ImageModelPricing] = {
+    "gemini-nano-banana-3": ImageModelPricing(
+        input_usd_per_mtok=1.50,
+        output_text_usd_per_mtok=7.50,
+        output_image_usd_per_mtok=30.00,
+        tokens_per_input_image=1120,
+        output_tokens_by_size=NANO_BANANA_3_OUTPUT_TOKENS,
+        default_size="1K",
+        source=_SRC_GEMINI_API,
+        source_note=_IMAGE_SOURCE_NOTE,
+        as_of=_NANO_BANANA_PRICING_AS_OF,
+    ),
+    "gemini-nano-banana-2.1": ImageModelPricing(
+        input_usd_per_mtok=1.50,
+        output_text_usd_per_mtok=7.50,
+        output_image_usd_per_mtok=30.00,
+        tokens_per_input_image=1120,
+        output_tokens_by_size=_NANO_BANANA_OUTPUT_TOKENS,
+        default_size="1K",
+        source=_SRC_GEMINI_API,
+        source_note=_IMAGE_SOURCE_NOTE,
+        as_of=_NANO_BANANA_PRICING_AS_OF,
+    ),
     "gemini-3.1-flash-image": ImageModelPricing(
         input_usd_per_mtok=0.50,
         output_text_usd_per_mtok=3.00,
@@ -474,7 +521,7 @@ _OMNI_MIN_DURATION = 3
 # Image sizes with a published price somewhere in the table. A size outside
 # this set is not "unpriced for this model", it is meaningless — so it yields
 # None rather than a fallback.
-_KNOWN_IMAGE_SIZES = frozenset({"512", "1K", "2K", "4K"})
+_KNOWN_IMAGE_SIZES = frozenset({"512", "1K", "2K", "4K", "8K"})
 
 # Spellings callers plausibly use for the 512px tier, plus the tolerated
 # lowercase 'k' that the API itself rejects.
@@ -508,7 +555,7 @@ def resolve_model_id(model: str) -> str:
     before issuing the call, and ``src.video`` translates Veo IDs per backend.
     Pricing has to follow those rewrites, otherwise a caller pinned to
     ``imagen-4.0-generate-001`` would be quoted nothing at all while their
-    account is charged for ``gemini-3.1-flash-image``.
+    account is charged for ``gemini-nano-banana-3``.
 
     Args:
         model: Any model ID the server accepts, current or superseded.
@@ -718,8 +765,8 @@ def estimate_image_cost(
     Args:
         model: Image model ID; retired/sunset IDs are priced as the
             replacement that ``src.image`` actually calls.
-        image_size: "512", "1K", "2K" or "4K" (case-insensitive). A size the
-            model cannot produce is priced at the model's default size,
+        image_size: "512", "1K", "2K", "4K" or "8K" (case-insensitive). A size
+            the model cannot produce is priced at the model's default size,
             because ``src.image`` drops the unsupported request and lets the
             model render its default.
         n: Number of images.
@@ -781,6 +828,73 @@ def estimate_image_cost(
         breakdown=breakdown,
         source=pricing.source,
         source_note=pricing.source_note,
+        as_of=pricing.as_of,
+    )
+
+
+def output_image_tokens(model: str, image_size: str) -> int | None:
+    """Output tokens one image at ``image_size`` bills on ``model``, or None."""
+    pricing = _IMAGE_PRICING.get(resolve_model_id(model))
+    size = _normalize_image_size(image_size)
+    if pricing is None or size is None:
+        return None
+    return pricing.output_tokens_by_size.get(size)
+
+
+def estimate_svg_cost(
+    model: str, image_size: str | None, *, source_images: int = 0
+) -> CostEstimate | None:
+    """What a layered SVG is known to cost before the call: a floor.
+
+    The PNG preview is free (0 output image tokens). Each raster layer the
+    model generates into the SVG bills as an output image at the size asked
+    for, up to 2K; a pure-vector SVG has none. The markup and the model's
+    reasoning bill as text. None of those is known before the call, so the
+    figure is the image sent to be redrawn, at the per-input-image rate,
+    and nothing else. The price of one raster layer is in the breakdown as
+    ``usd_per_raster_layer``.
+
+    Args:
+        model: The model; only gemini-nano-banana-3 draws SVG.
+        image_size: The size asked for; None is the 2K SVG default.
+        source_images: Images sent to be redrawn (0 or 1).
+
+    Returns:
+        A ``CostEstimate`` with ``is_estimate=True``, or None when the model
+        or the size is unpriced.
+    """
+    model_id = resolve_model_id(model)
+    pricing = _IMAGE_PRICING.get(model_id)
+    if pricing is None or source_images < 0:
+        return None
+    layer_size = svg_layer_size(image_size)
+    per_layer = pricing.usd_per_image(layer_size)
+    if per_layer is None:
+        return None
+    input_tokens = source_images * pricing.tokens_per_input_image
+    input_usd = input_tokens * pricing.input_usd_per_mtok / _TOKENS_PER_MILLION
+    breakdown: dict[str, float] = {
+        "images": 0.0,
+        "output_image_tokens": 0.0,
+        "output_image_usd": 0.0,
+        "usd_per_raster_layer": per_layer,
+    }
+    if input_tokens:
+        breakdown["input_tokens"] = float(input_tokens)
+        breakdown["input_usd"] = input_usd
+    return CostEstimate(
+        usd=input_usd,
+        is_estimate=True,
+        unit="image",
+        detail=(
+            f"layered SVG on {model_id}: the preview is free; each raster layer "
+            f"(${per_layer:.4f} at {layer_size}), the markup and the reasoning "
+            "are billed on top and are not in this figure"
+        ),
+        breakdown=breakdown,
+        source=pricing.source,
+        source_note=pricing.source_note,
+        as_of=pricing.as_of,
     )
 
 
@@ -1087,6 +1201,15 @@ def actual_image_cost(
         if usage.candidates_tokens is not None:
             text_tokens = max(text_tokens, usage.candidates_tokens - image_tokens)
         output_reported = True
+    elif usage.candidate_modalities:
+        # The split was reported and names no image: none was billed. A
+        # pure-vector SVG answers like this, and pricing its markup at the
+        # image rate overstated it twentyfold.
+        image_tokens = 0.0
+        text_tokens = sum(usage.candidate_modalities.values())
+        if usage.candidates_tokens is not None:
+            text_tokens = max(text_tokens, usage.candidates_tokens)
+        output_reported = True
     elif usage.candidates_tokens is not None:
         # Only a total. Image models emit a fixed, documented number of image
         # tokens per rendered image, so attribute those first and treat the
@@ -1100,8 +1223,8 @@ def actual_image_cost(
         text_tokens = 0.0
         output_reported = False
 
-    # Thinking tokens (gemini-3-pro-image) are billed at the text output rate
-    # and are reported separately from candidates_token_count.
+    # Thinking tokens are billed at the text output rate and are reported
+    # separately from candidates_token_count.
     text_tokens += usage.thoughts_tokens or 0.0
 
     prompt_tokens = usage.prompt_tokens or 0.0
@@ -1120,11 +1243,18 @@ def actual_image_cost(
         breakdown["output_text_tokens"] = text_tokens
         breakdown["output_text_usd"] = text_usd
 
+    # An upscale's usage has come back with no input count at all, which is
+    # not the same as zero: say so rather than report "0 input tokens".
+    input_note = (
+        f"{prompt_tokens:g} input tokens"
+        if usage.prompt_tokens is not None
+        else "input tokens not reported, so none are counted"
+    )
     if output_reported:
         detail = (
             f"{n} image{'s' if n != 1 else ''} @ {size} on {model_id} — "
             f"{image_tokens:g} image + {text_tokens:g} text output tokens, "
-            f"{prompt_tokens:g} input tokens"
+            f"{input_note}"
         )
     else:
         detail = (
@@ -1140,6 +1270,7 @@ def actual_image_cost(
         breakdown=breakdown,
         source=pricing.source,
         source_note=pricing.source_note,
+        as_of=pricing.as_of,
     )
 
 
@@ -1273,7 +1404,7 @@ def actual_video_cost(
 
 # Breakdown entries that are rates, not quantities: adding them across
 # components produces a number that means nothing.
-_RATE_BREAKDOWN_KEYS = frozenset({"usd_per_second"})
+_RATE_BREAKDOWN_KEYS = frozenset({"usd_per_second", "usd_per_raster_layer"})
 
 
 def sum_costs(
@@ -1554,7 +1685,7 @@ def describe_model_pricing(model: str) -> dict[str, Any] | None:
             "model": model_id,
             "requested_model": str(model),
             "kind": "image",
-            "pricing_as_of": PRICING_AS_OF,
+            "pricing_as_of": image.as_of or PRICING_AS_OF,
             "source": image.source,
             "source_note": image.source_note,
             "input_usd_per_mtok": image.input_usd_per_mtok,

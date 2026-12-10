@@ -1,6 +1,6 @@
 {
   "name": "gemini-media",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Plan, generate, and edit images and video with Gemini, Veo, and Omni, with cost estimates before generation.",
   "author": {
     "name": "CxOAGI"

@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, get_args
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -44,8 +44,20 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import TextContent
 from PIL import Image as PILImage
 
-from .image import ImageModel, ImageSize, MediaResolution, RetiredImageModel
+from .image import (
+    DEFAULT_IMAGE_MODEL,
+    MAX_UPSCALE_IMAGES,
+    NANO_BANANA_3,
+    Background,
+    ImageModel,
+    ImageSize,
+    MediaResolution,
+    RetiredImageModel,
+    ThinkingLevel,
+    UpscaleSize,
+)
 from .image import generate_image as generate_image_impl
+from .image import upscale_images as upscale_images_impl
 from .omni import (
     OMNI_CONVERSATIONAL_EXTENSION_SENDS_DURATION,
     OmniSubmission,
@@ -410,6 +422,7 @@ def _compute_allowed_gcs_buckets() -> frozenset[str]:
 _parse_service_account_json = credentials.parse_service_account_json
 _service_account_credentials = credentials.service_account_credentials
 _vertex_client_kwargs = credentials.vertex_client_kwargs
+_gemini_api_client_kwargs = credentials.gemini_api_client_kwargs
 
 
 def setup_vertex_credentials() -> Path | None:
@@ -457,7 +470,7 @@ def create_client() -> genai.Client:
         return genai.Client(**_vertex_client_kwargs())
     api_key = os.environ.get("GEMINI_API_KEY")
     if api_key:
-        return genai.Client(api_key=api_key, vertexai=False)
+        return genai.Client(**_gemini_api_client_kwargs(api_key))
     raise RuntimeError("No credentials configured")
 
 
@@ -472,7 +485,7 @@ def create_gemini_api_client() -> genai.Client | None:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return None
-    return genai.Client(api_key=api_key, vertexai=False)
+    return genai.Client(**_gemini_api_client_kwargs(api_key))
 
 
 def _client_for_video_model(app_ctx: AppContext, model: str) -> genai.Client:
@@ -3016,10 +3029,12 @@ def _image_cost_estimate(
     *,
     usage: dict[str, Any] | None = None,
     n: int = 1,
+    input_images: int = 0,
 ) -> Any:
     """Raw pricing estimate for an image call, or None if unpriceable.
 
-    Metered from reported usage when available, otherwise a unit estimate.
+    Metered from reported usage when available, otherwise a unit estimate,
+    which counts ``input_images`` at the model's per-input-image rate.
     Returns the pricing object (not a dict) so several calls can be summed.
     """
     try:
@@ -3028,7 +3043,7 @@ def _image_cost_estimate(
         size = image_size or "1K"
         if usage is not None:
             return actual_image_cost(model, usage, size, n)
-        return estimate_image_cost(model, size, n)
+        return estimate_image_cost(model, size, n, reference_images=input_images)
     except Exception:  # pragma: no cover - defensive
         logger.debug("Could not compute image cost", exc_info=True)
         return None
@@ -3040,9 +3055,220 @@ def _image_cost(
     *,
     usage: dict[str, Any] | None = None,
     n: int = 1,
+    input_images: int = 0,
 ) -> dict[str, Any] | None:
     """Cost for an image call, shaped for the MCP response."""
-    return _cost_payload(_image_cost_estimate(model, image_size, usage=usage, n=n))
+    return _cost_payload(
+        _image_cost_estimate(
+            model, image_size, usage=usage, n=n, input_images=input_images
+        )
+    )
+
+
+# How far a source's shape may be from the nearest aspect ratio the model
+# renders before decompose_image says the layers will not overlay it. A
+# 1920x1080 frame is 16:9 exactly; a 1000x700 scan is 5% off 3:2.
+_LAYER_ASPECT_TOLERANCE = 0.02
+
+
+def _upscale_total_label(held: int, count: int) -> str:
+    """How an over-limit error names the first ``held`` of ``count`` inputs."""
+    if held == count:
+        return f"The {count} image(s) to upscale"
+    return f"The first {held} of {count} images to upscale"
+
+
+def _layer_shape(width: int, height: int) -> tuple[str, list[str]]:
+    """The aspect ratio layers of a ``width`` x ``height`` source render at.
+
+    With a warning when the nearest shape the model renders is not the
+    source's, because the layers then do not overlay it.
+    """
+    from .image import nearest_aspect_ratio
+
+    aspect_ratio, error = nearest_aspect_ratio(width, height)
+    if error <= _LAYER_ASPECT_TOLERANCE:
+        return aspect_ratio, []
+    return aspect_ratio, [
+        f"The source is {width}x{height}, and the nearest shape the "
+        f"model renders is {aspect_ratio}, {error:.0%} off. The "
+        "layers are that shape, so they will not overlay the "
+        "source exactly; crop the source to it first for layers "
+        "that register."
+    ]
+
+
+def _svg_quote_note(estimate: dict[str, Any] | None, layer_size: str) -> str:
+    """What an SVG quote leaves out, and what that has measured."""
+    per_layer = (estimate or {}).get("breakdown", {}).get("usd_per_raster_layer")
+    price = f" (${per_layer:.4f})" if isinstance(per_layer, (int, float)) else ""
+    return (
+        "The PNG preview is free. Each raster layer the model draws into the "
+        f"SVG bills as a {layer_size} image{price}, and the markup and the "
+        "model's reasoning bill as text. None of that is known before the "
+        "call, so the quote is only the image sent to be redrawn, if any. "
+        "MEASURED on 2026-12-08: a poster with one raster layer billed $0.13 "
+        "and an icon redrawn as paths $0.07. The real run reports what was "
+        "metered."
+    )
+
+
+# The director opens a take to review it under the same pixel ceiling an input
+# image has (src/image.py: _MAX_SOURCE_PIXELS, 40 MP), and an 8K render is 60
+# to 67 MP. Left to run, every take would render, bill and come back
+# unreviewed, so the combination is refused before the first call.
+_DIRECTOR_CANNOT_REVIEW_8K = (
+    "director_notes cannot be combined with image_size='8K': an 8K render is "
+    "about 67 megapixels, more than the director can open to review, so each "
+    "take would be rendered and billed and none checked. Render at 4K or "
+    "below with director_notes, then call upscale_image on the take you keep. "
+    "Nothing was sent."
+)
+
+_MASK_NEEDS_AN_IMAGE = (
+    "mask_uri marks where an image may be edited, so it needs the image: give "
+    "image_uri or image_base64 as well."
+)
+
+# The service ignores image_size and aspect_ratio beside a mask.
+_MASKED_EDIT_KEEPS_ITS_SIZE = (
+    "image_size and aspect_ratio do not apply to a masked edit: it comes back "
+    "the size of the image it edits."
+)
+
+
+def _image_entries(rendered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each saved image as the JSON reports it: where it is and what it is.
+
+    The inline preview travels as its own content block, so it is left out.
+    """
+    return [
+        {"index": index, **{k: v for k, v in image.items() if k != "image_preview"}}
+        for index, image in enumerate(rendered)
+    ]
+
+
+def _preview_blocks(rendered: list[dict[str, Any]]) -> list[Image]:
+    """A JPEG preview block for every saved image that has one.
+
+    An image whose preview could not be made is still on disk and still
+    reported in the JSON; it only has no block here.
+    """
+    blocks: list[Image] = []
+    for image in rendered:
+        preview = image.get("image_preview")
+        if preview:
+            blocks.append(
+                Image(data=base64.b64decode(preview.split(",")[1]), format="jpeg")
+            )
+    return blocks
+
+
+async def _image_text_only(
+    ctx: Context[ServerSession, AppContext],
+    app_ctx: AppContext,
+    result: dict[str, Any],
+    image_size: str | None,
+) -> list[TextContent]:
+    """Report a response that carried text and no image: a refusal, usually.
+
+    It is still a billed call, so it is priced, at no images, which bills the
+    reported output tokens as text.
+    """
+    usage = result.get("usage")
+    if usage:
+        cost = _image_cost(result["model"], image_size, usage=usage, n=0)
+        if cost:
+            result["cost"] = cost
+    for warning in result.get("warnings", []):
+        await ctx.warning(warning)
+    await ctx.info("Model returned text only")
+    return [TextContent(type="text", text=_respond(app_ctx, result))]
+
+
+async def _image_tool_error(
+    ctx: Context[ServerSession, AppContext], what: str, error: Exception
+) -> list[TextContent]:
+    """The error body every image tool returns."""
+    await ctx.error(f"{what} failed: {error}")
+    logger.exception("Tool error")
+    body: dict[str, Any] = {"error": str(error)}
+    if (status := http_status(error)) is not None:
+        body["status_code"] = status
+    if (wait := retry_after_seconds(error)) is not None:
+        body["retry_after_seconds"] = wait
+    return [TextContent(type="text", text=json.dumps(body))]
+
+
+async def _local_input_or_none(
+    app_ctx: AppContext, uri: str | None, encoded: str | None, param: str
+) -> bytes | None:
+    """An input's bytes, for a dry run, when they can be had without a download.
+
+    A dry run sends and downloads nothing, but a local file or inline base64
+    is already here, so the checks the render runs on its bytes can run on
+    the quote too. A gs:// or http(s) source returns None and is checked by
+    the render.
+    """
+    if uri:
+        if uri.startswith(("gs://", "http://", "https://")):
+            return None
+        data = await fetch(
+            uri,
+            allowed_dir=app_ctx.data_folder,
+            allowed_gcs_buckets=app_ctx.allowed_gcs_buckets,
+        )
+        if data is None:
+            raise ValueError(_fetch_failure(param, uri, app_ctx.data_folder))
+        return _not_empty(data, param, uri)
+    if encoded:
+        return _not_empty(_decode_base64_capped(encoded), "image_base64", None)
+    if uri is not None:
+        # An empty string names a source and gives none: the render's fetch
+        # fails on it, so the quote does, in the render's words.
+        raise ValueError(_fetch_failure(param, uri, app_ctx.data_folder))
+    return None
+
+
+def _is_vertex(app_ctx: AppContext) -> bool:
+    return bool(getattr(app_ctx.client._api_client, "vertexai", False))
+
+
+async def _fetch_image_input(
+    app_ctx: AppContext, uri: str | None, encoded: str | None, param: str
+) -> bytes:
+    """Fetch the one image a tool works on, from a URI or from base64.
+
+    Raises:
+        ValueError: If neither was given, or the URI cannot be fetched. A
+            source that is named and missing must fail the call, not turn it
+            into a different request.
+    """
+    if uri:
+        data = await fetch(
+            uri,
+            allowed_dir=app_ctx.data_folder,
+            allowed_gcs_buckets=app_ctx.allowed_gcs_buckets,
+        )
+        if data is None:
+            raise ValueError(_fetch_failure(param, uri, app_ctx.data_folder))
+        return _not_empty(data, param, uri)
+    if encoded:
+        return _not_empty(_decode_base64_capped(encoded), "image_base64", None)
+    raise ValueError(f"Give the image as {param} or as image_base64.")
+
+
+def _not_empty(data: bytes, param: str, uri: str | None) -> bytes:
+    """``data``, or an error when a source that was named holds no bytes.
+
+    Empty bytes are falsy, and the image tools read a falsy input as no input
+    at all: an empty file named as the image to redraw or split became a
+    prompt-only render, billed as one.
+    """
+    if data:
+        return data
+    where = f" ({uri})" if uri else ""
+    raise ValueError(f"{param}{where} is empty (0 bytes). Nothing was sent.")
 
 
 def _read_local_file(uri: str, allowed_dir: Path, max_bytes: int) -> bytes:
@@ -4284,7 +4510,11 @@ mcp = FastMCP(
     instructions=(
         "Generate and edit images and video on Google Gemini and Veo 3.1. "
         "plan_generation ranks tool and model options for an intent with costs "
-        "and generates nothing; generate_storyboard and generate_clip build "
+        "and generates nothing; generate_image renders and edits stills, with "
+        "transparent backgrounds and masked edits on Nano Banana 3; "
+        "upscale_image, decompose_image and generate_svg upscale stills to 8K, "
+        "split one into layers and draw editable SVG; "
+        "generate_storyboard and generate_clip build "
         "reviewable boards and multi-beat reels; generate_transition and "
         "generate_bridge join shots; edit_video and loop_extend revise and "
         "extend footage. Every generation tool takes dry_run to return a cost "
@@ -4519,54 +4749,81 @@ async def _review_take(
     provider refusal or a malformed answer is an abstention with a reason, and
     the take is still delivered.
     """
+    from dataclasses import replace
+
     from . import director
-    from .pricing import actual_understanding_cost
+    from .pricing import actual_understanding_cost, sum_costs
 
     media_url = str(payload.get("image_url") or payload.get("video_url") or "")
     duration = payload.get("duration_seconds")
     duration_s = float(duration) if isinstance(duration, (int, float)) else None
     is_vertex = getattr(client._api_client, "vertexai", False)
+    # Every image the take returned, in order: several cutouts come back as
+    # one image per object, and image_url is only the last of them. A check
+    # on the set reviewed against that one image passed or failed unseen.
+    subject_urls = [media_url]
+    if media_kind == "image":
+        listed = [
+            str(entry["image_url"])
+            for entry in payload.get("images") or []
+            if isinstance(entry, dict) and entry.get("image_url")
+        ]
+        subject_urls = listed or subject_urls
 
-    async def read_subject() -> tuple[Any, bytes] | str:
-        """The render as a request part and its bytes, or why it can't be."""
+    async def read_subject() -> tuple[list[Any], bytes] | str:
+        """The render as request parts and its bytes, or why it can't be."""
         nonlocal duration_s
         if media_kind == "video" and media_url.startswith("gs://") and is_vertex:
             part = director.video_part(
                 "video/mp4", uri=media_url, duration_s=duration_s
             )
-            return part, media_url.encode()
-        # A clip goes inline as it is, so it is capped here; an image is
-        # scaled down below, so it is fetched under the ordinary cap.
-        data = await fetch(
-            media_url,
-            allowed_dir=app_ctx.data_folder,
-            allowed_gcs_buckets=app_ctx.allowed_gcs_buckets,
-            max_bytes=(
-                director.MAX_INLINE_MEDIA_BYTES
-                if media_kind == "video"
-                else MAX_FETCH_BYTES
-            ),
-        )
-        if data is None:
-            return (
-                "The render could not be read inline: it is larger than "
-                f"{director.MAX_INLINE_MEDIA_BYTES // (1024 * 1024)} MB or "
-                "not readable from here."
+            return [part], media_url.encode()
+        parts: list[Any] = []
+        held = b""
+        for url in subject_urls:
+            # A clip goes inline as it is, so it is capped here; an image is
+            # scaled down below, so it is fetched under the ordinary cap.
+            data = await fetch(
+                url,
+                allowed_dir=app_ctx.data_folder,
+                allowed_gcs_buckets=app_ctx.allowed_gcs_buckets,
+                max_bytes=(
+                    director.MAX_INLINE_MEDIA_BYTES
+                    if media_kind == "video"
+                    else MAX_FETCH_BYTES
+                ),
             )
-        if media_kind == "video":
-            if duration_s is None:
-                # An omni edit leaves the length to the service and reports
-                # none. Without it a per-second answer shorter than the clip
-                # could pass, and evidence past its end would go unchecked.
-                duration_s = await _probe_media(measure_video_duration_bytes, data)
-            return director.video_part(
-                "video/mp4", data=data, duration_s=duration_s
-            ), data
-        try:
-            data, mime = await asyncio.to_thread(director.prepare_review_image, data)
-        except Exception as exc:  # noqa: BLE001 - an unreadable render abstains
-            return str(exc)
-        return director.image_part(data, mime), data
+            if data is None:
+                return (
+                    "The render could not be read inline: it is larger than "
+                    f"{director.MAX_INLINE_MEDIA_BYTES // (1024 * 1024)} MB or "
+                    "not readable from here."
+                )
+            if media_kind == "video":
+                if duration_s is None:
+                    # An omni edit leaves the length to the service and reports
+                    # none. Without it a per-second answer shorter than the
+                    # clip could pass, and evidence past its end would go
+                    # unchecked.
+                    duration_s = await _probe_media(measure_video_duration_bytes, data)
+                return [
+                    director.video_part("video/mp4", data=data, duration_s=duration_s)
+                ], data
+            try:
+                data, mime = await asyncio.to_thread(
+                    director.prepare_review_image, data
+                )
+            except Exception as exc:  # noqa: BLE001 - an unreadable render abstains
+                return str(exc)
+            parts.append(director.image_part(data, mime))
+            held += data
+        if len(held) > director.MAX_INLINE_MEDIA_BYTES:
+            return (
+                f"The {len(parts)} images the render returned are larger than "
+                f"{director.MAX_INLINE_MEDIA_BYTES // (1024 * 1024)} MB together, "
+                "too much to review inline."
+            )
+        return parts, held
 
     def skipped(
         reason: str, detail: str, attempts: int = 1
@@ -4627,9 +4884,15 @@ async def _review_take(
             director.media_label(ref.key),
             director.image_part(ref_bytes, ref_mime),
         ]
-    parts += [director.media_label(director.SUBJECT_KEY), subject]
+    parts += [director.media_label(director.SUBJECT_KEY), *subject]
     system, user = director.build_review_request(
-        checks, take_prompt, media_kind, shown, audio_requested, duration_s
+        checks,
+        take_prompt,
+        media_kind,
+        shown,
+        audio_requested,
+        duration_s,
+        subject_images=len(subject),
     )
     review_timeout = (
         director.IMAGE_REVIEW_TIMEOUT_SECONDS
@@ -4654,27 +4917,78 @@ async def _review_take(
             )
         review_timeout = min(review_timeout, left - 5.0)
     parts.append(types.Part(text=user))
-    outcome = await director.call_model(
-        client,
-        model,
-        system=system,
-        parts=parts,
-        schema=director.REVIEW_SCHEMA,
-        thinking_level=director.REVIEW_THINKING_LEVEL,
-        max_output_tokens=director.review_max_output_tokens(media_kind),
-        # Seeded from the render's address and size, not its bytes: hashing
-        # 20 MB on the event loop buys nothing a seed needs.
-        seed=director.request_seed(
-            model, system, user, media_url, str(len(subject_bytes))
-        ),
-        timeout_s=review_timeout,
-        media_resolution=(
-            types.MediaResolution.MEDIA_RESOLUTION_HIGH
-            if media_kind == "image"
-            else types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
-        ),
-    )
+
+    async def review_call(timeout_s: float) -> Any:
+        return await director.call_model(
+            client,
+            model,
+            system=system,
+            parts=parts,
+            schema=director.REVIEW_SCHEMA,
+            thinking_level=director.REVIEW_THINKING_LEVEL,
+            max_output_tokens=director.review_max_output_tokens(media_kind),
+            # Seeded from the render's address and size, not its bytes: hashing
+            # 20 MB on the event loop buys nothing a seed needs.
+            seed=director.request_seed(
+                model, system, user, media_url, str(len(subject_bytes))
+            ),
+            timeout_s=timeout_s,
+            media_resolution=(
+                types.MediaResolution.MEDIA_RESOLUTION_HIGH
+                if media_kind == "image"
+                else types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+            ),
+        )
+
+    outcome = await review_call(review_timeout)
     cost = actual_understanding_cost(model, outcome.usage, label="review call")
+    if (
+        outcome.status == "error"
+        and outcome.reason == "timeout"
+        and outcome.attempts == 1
+    ):
+        # A timed-out request has spent its own budget, so the retry is a
+        # second request with a fresh one, as a render's is: several images
+        # make a slow review, and a take that is never reviewed can be
+        # neither passed nor retaken. Within timeout_seconds when one is set.
+        delay = director.RETRY_DELAY_SECONDS["transient"]
+        retry_timeout = (
+            director.IMAGE_REVIEW_TIMEOUT_SECONDS
+            if media_kind == "image"
+            else director.VIDEO_REVIEW_TIMEOUT_SECONDS
+        )
+        if deadline is not None:
+            retry_timeout = min(
+                retry_timeout, deadline - time.monotonic() - delay - 5.0
+            )
+        if retry_timeout < director.MIN_RETRY_SECONDS:
+            outcome = replace(
+                outcome,
+                retry_skipped=(
+                    f"{max(retry_timeout, 0.0):.0f}s of timeout_seconds would "
+                    "have been left for a second review after the wait; a "
+                    f"retry needs {director.MIN_RETRY_SECONDS:g}s."
+                ),
+            )
+        else:
+            await asyncio.sleep(delay)
+            second = await review_call(retry_timeout)
+            costs = [
+                c
+                for c in (
+                    cost,
+                    actual_understanding_cost(model, second.usage, label="review call"),
+                )
+                if c is not None
+            ]
+            cost = (
+                sum_costs(costs, label="review calls")
+                if len(costs) > 1
+                else costs[0]
+                if costs
+                else None
+            )
+            outcome = replace(second, retried=("timeout", *second.retried))
     if outcome.status != "ok":
         return (
             director.TakeReview(
@@ -4931,13 +5245,15 @@ async def _directed_unguarded(
             "how_to_read": (
                 "estimated_cost prices the worst case: every take rendered and "
                 "reviewed, each director call at its output cap, no cache hits. "
-                "The call stops early as soon as a take passes. Three charges "
+                "The call stops early as soon as a take passes. Four charges "
                 "cannot be priced in advance and are not included: an image "
-                "render's input tokens (generate_image quotes output only), a "
-                "director request that fails without reporting its usage, and "
-                "a render that fails with a server error or a timeout and is "
-                "tried again, which may bill for the failed attempt. A warning "
-                "names either of the last two if it happens."
+                "render's input tokens (generate_image quotes output only), "
+                "the input tokens of every image after the first that a take "
+                "returns, each of which its review is shown, a director request "
+                "that fails without reporting its usage, and a render that "
+                "fails with a server error or a timeout and is tried again, "
+                "which may bill for the failed attempt. A warning names "
+                "either of the last two if it happens."
             ),
         }
         return await _finish(payload, others)
@@ -5326,6 +5642,15 @@ async def _directed_unguarded(
             "render_cost": payload.get("cost"),
             "review_cost": cost_to_dict(review_cost),
         }
+        # Several cutouts come back as one image each and media_url is the
+        # last of them, while the reviewer was shown every one.
+        take_images = [
+            str(entry["image_url"])
+            for entry in payload.get("images") or []
+            if isinstance(entry, dict) and entry.get("image_url")
+        ]
+        if len(take_images) > 1:
+            summary["media_urls"] = take_images
         # The handle a caller needs to continue or reconcile this take, which
         # the top level carries only for the take returned.
         for handle in ("operation_name", "interaction_id"):
@@ -5487,37 +5812,66 @@ async def generate_image(
     dry_run: bool = False,
     director_notes: str | None = None,
     max_retakes: int = DEFAULT_MAX_RETAKES,
+    background: Background | None = None,
+    thinking_level: ThinkingLevel | None = None,
+    mask_uri: str | None = None,
 ):
     """Generate an image using Google Gemini image models.
+
+    On "gemini-nano-banana-3" the prompt alone also does the following; no
+    other parameter is involved unless one is named:
+      - A cutout: "Extract only the red espresso machine onto a transparent
+        background, at its original position and scale" with
+        background="transparent" and the photo as image_uri. Ask for several
+        objects and each comes back as its own image, listed under "images".
+      - A depth map, a surface-normal map or an instance-segmentation map of
+        image_uri: describe the colour coding you want ("a metric depth map,
+        black at 0 m to white at infinity"). Maps come back as JPEG.
+    To upscale an image use upscale_image, to split one into layers use
+    decompose_image, and for an editable SVG use generate_svg.
 
     Args:
         ctx: MCP context with application state
         prompt: Text description of the image to generate
         model: Which model to call. Pick by use case:
-               - Default / conversational edits / balanced, up to 4K:
-                 "gemini-3.1-flash-image" (GA, Nano Banana 2)
+               - Default / conversational edits / balanced, 1K to 8K, and the
+                 only model with transparent backgrounds and masked edits:
+                 "gemini-nano-banana-3" (GA, Nano Banana 3)
                - Cheapest / fast iteration, 1K output only:
                  "gemini-3.1-flash-lite-image" (GA) — it cannot produce 2K or
-                 4K, so use flash or pro when image_size is 2K/4K
+                 larger, so use another model when image_size is above 1K
                - Most capable: reasoning + precise text rendering, 4K,
                  up to 14 reference images:
                  "gemini-3-pro-image" (GA, Nano Banana Pro)
-               Pick one of the three above and nothing else. The remaining IDs
-               in the schema are superseded and exist only so pinned
-               configurations keep working: every "imagen-*" image endpoint is
-               discontinued 2026-08-17, the "-preview" image aliases were
-               retired 2026-06-25, and "gemini-2.5-flash-image" is scheduled
-               for shutdown 2026-10-02. Requesting one of those is rerouted to
-               the GA replacement and reported under "warnings".
+               - Nano Banana 3's predecessor at the same price, up to 4K:
+                 "gemini-nano-banana-2.1" (GA)
+               Pick one of the four above. "gemini-3.1-flash-image" (Nano
+               Banana 2, the former default) still runs but is deprecated
+               with no shutdown date, and costs twice what Nano Banana 3 does
+               at 1K and 2K; a request for it carries a notice under "warnings". The
+               remaining IDs in the schema are superseded and exist only so
+               pinned configurations keep working: every "imagen-*" image
+               endpoint is discontinued 2026-08-17, the "-preview" image
+               aliases were retired 2026-06-25, and "gemini-2.5-flash-image"
+               is scheduled for shutdown 2027-03-15. Requesting one of those
+               is rerouted to the replacement Google names and reported under
+               "warnings".
         image_uri: Input image URI (gs://, http://, file://) for image-to-image
         image_base64: Base64 encoded input image (prefer image_uri)
         reference_image_uris: List of reference image URIs (up to 14 for Gemini 3.x image models).
             Use up to 6 object images for high-fidelity inclusion,
             up to 5 human images for character consistency across scenes.
-        image_size: Output image size for Gemini 3.x image models (must use uppercase K):
+        image_size: Output image size (must use uppercase K). A model asked
+            for a size it cannot produce renders its default size and says so
+            under "warnings":
             - "1K": 1024px
             - "2K": 2048px — not supported by gemini-3.1-flash-lite-image
             - "4K": 4096px — not supported by gemini-3.1-flash-lite-image
+            - "8K": 8192px, about 67 megapixels — gemini-nano-banana-3 only.
+              Takes minutes, and the file is too large for this server to take
+              back as an input: to edit or animate the picture, work at 4K or
+              below and call upscale_image last. Not with director_notes,
+              for the same reason: the director cannot open an 8K take.
         media_resolution: Input image processing resolution:
             - "MEDIA_RESOLUTION_LOW": Faster, lower token usage
             - "MEDIA_RESOLUTION_MEDIUM": Balanced
@@ -5541,9 +5895,11 @@ async def generate_image(
             take, and `cost` covers every take and every director call. Omit it
             and the tool behaves exactly as it does without a director: no
             extra call and no extra cost.
-            In the notes, call the image being edited "the source image" and
-            reference_image_uris[0] "reference 1", [1] "reference 2" and so on;
-            the reviewer is shown the source and the first three references.
+            In the notes, call the image being edited "the source image",
+            mask_uri "the mask", and reference_image_uris[0] "reference 1", [1]
+            "reference 2" and so on; the reviewer is shown the source, the
+            mask and the first three references, and every image the take
+            returned.
             Put text that must appear in quotes, exactly as it should be set
             ('the headline reads "Slow mornings, good coffee."'): it is
             compared character for character, case and punctuation included.
@@ -5553,6 +5909,34 @@ async def generate_image(
             away with a 429 (image quotas can allow only a few renders a
             minute) or a server error is tried again after 10 s, then 30 s,
             or the wait the 429 asked for, while the call's time allows.
+        background: gemini-nano-banana-3 only. "transparent" returns an RGBA
+            PNG with a real alpha channel; "opaque" forces a filled background
+            even when the input has alpha; "auto" (the default) lets the model
+            decide from the prompt and the input. With "transparent", describe
+            the subject only: naming a white, black or checkerboard background
+            in the prompt paints it into the picture. Asking another model for
+            "transparent" is refused before anything is sent.
+        thinking_level: How much the model reasons before it renders:
+            "minimal", "medium" or "high". The Nano Banana models take all
+            three and default to "medium"; the 3.1 Flash models take "minimal"
+            and "high"; gemini-3-pro-image takes none. Higher is slower and
+            bills more thinking tokens, and helps dense layouts and
+            multi-object requests. A level the model does not take is left
+            out and reported under "warnings".
+        mask_uri: gemini-nano-banana-3 only. A PNG the same pixel size as
+            image_uri, white where the edit may paint and black where the
+            image must stay as it is; the prompt then describes what goes in
+            the white area. Needs image_uri or image_base64, sent with the
+            mask byte for byte, so it must be a fully opaque PNG, JPEG or
+            WEBP of 512x512 to 2048x2048 pixels in area and at most 8:1.
+            That, and a mask that is not a PNG, is another size, or has no
+            white pixel, is refused before anything is sent, as are the
+            image, the mask and any references together over 20 MB on the
+            Gemini API (100 MB on Vertex AI). The edit comes back the size
+            of the image it edits and bills at that size: image_size "4K" or
+            "8K" is refused beside a mask, and 1K, 2K and aspect_ratio are
+            ignored. A dry run applies the same checks to whichever inputs
+            are local or base64, and leaves a remote one to the render.
         dry_run: When True, generate nothing and return only the cost estimate
             and the resolved model/parameters. Free and instant — use it to
             price a call before committing to it. A real run reports the
@@ -5568,8 +5952,19 @@ async def generate_image(
 
     Returns:
         Two content blocks: a JPEG preview of the image, then JSON with
-        message, image_url, prompt and model. The preview is that separate
-        image block — there is no image_preview key in the JSON.
+        message, image_url, mime_type, width, height, has_alpha, prompt and
+        model. The preview is that separate image block — there is no
+        image_preview key in the JSON. A transparent image is previewed over
+        a grey checkerboard; has_alpha says whether the file itself has an
+        alpha channel.
+
+        When the model returns more than one image (several cutouts, say),
+        every one is saved and billed: the JSON lists them in order under
+        images, each with image_url, mime_type, width, height and has_alpha,
+        there is a preview block for each, and image_url is the last of
+        them.
+        gemini-nano-banana-3 returns an opaque image as JPEG and a
+        transparent one as PNG; the file extension follows the bytes.
 
         The JSON also carries, when they apply: thought_signature_url (Gemini
         3.x, pass it back to keep editing), cost (metered from the token
@@ -5587,6 +5982,17 @@ async def generate_image(
         estimated_cost and any warnings.
     """
     if director_notes is not None:
+        from .image import resolve_image_model as resolve_directed_model
+
+        # On the size the resolved model will really render: 8K asked of a
+        # model without it is dropped to that model's default, which the
+        # director can review.
+        if resolve_directed_model(model, image_size)[2] == "8K":
+            return [
+                TextContent(
+                    type="text", text=json.dumps({"error": _DIRECTOR_CANNOT_REVIEW_8K})
+                )
+            ]
         return await _directed(
             ctx,
             render=lambda take_prompt, quote, _time_left=None: generate_image(
@@ -5602,6 +6008,9 @@ async def generate_image(
                 person_generation=person_generation,
                 thought_signature_url=thought_signature_url,
                 dry_run=quote,
+                background=background,
+                thinking_level=thinking_level,
+                mask_uri=mask_uri,
             ),
             returns_content=True,
             media_kind="image",
@@ -5611,6 +6020,7 @@ async def generate_image(
             dry_run=dry_run,
             references=_review_references(
                 _uri_or_base64("source", "image", image_uri, image_base64),
+                ("mask", "mask_uri", mask_uri),
                 *(
                     ("reference", f"reference_image_uris[{i}]", uri)
                     for i, uri in enumerate(reference_image_uris or [])
@@ -5626,6 +6036,28 @@ async def generate_image(
         # blank beat/shot prompt, but the primitive priced and billed one.
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be a non-empty description of the image.")
+
+        # Settled before anything is fetched or priced, and the same way for
+        # a quote and a render: a transparent background or a mask on a model
+        # without them is refused here, where it has cost nothing.
+        from .image import resolve_image_model, resolve_image_options
+
+        resolved, plan_warnings, effective_size = resolve_image_model(model, image_size)
+        _, _, option_warnings = resolve_image_options(
+            resolved,
+            background=background,
+            thinking_level=thinking_level,
+            masked=mask_uri is not None,
+        )
+        if mask_uri is not None and not (image_uri or image_base64):
+            raise ValueError(_MASK_NEEDS_AN_IMAGE)
+        mask_notes: list[str] = []
+        if mask_uri is not None:
+            from .image import check_masked_edit_size
+
+            check_masked_edit_size(effective_size)
+            if image_size is not None or aspect_ratio is not None:
+                mask_notes.append(_MASKED_EDIT_KEEPS_ITS_SIZE)
 
         # An over-count reference list is truncated to what the model accepts;
         # say so on both surfaces rather than silently dropping a reference the
@@ -5650,13 +6082,10 @@ async def generate_image(
             ]
 
         if dry_run:
-            # Resolve the model the same way the impl would, so the estimate
-            # prices what would actually run rather than the requested alias.
-            from .image import resolve_image_model
-
-            resolved, plan_warnings, effective_size = resolve_image_model(
-                model, image_size
-            )
+            # The model was resolved above the same way the impl would, so the
+            # estimate prices what would actually run rather than the
+            # requested alias, and reports the options the render would drop.
+            plan_warnings = plan_warnings + option_warnings
 
             # Refuse a local source the real run would reject, so a quote does
             # not price a render that cannot fetch its inputs. After the model
@@ -5667,6 +6096,7 @@ async def generate_image(
             # so validating a bad 15th reference would refuse one the render
             # silently drops (and warns about, below).
             _assert_local_source(image_uri, data_dir, "image_uri")
+            _assert_local_source(mask_uri, data_dir, "mask_uri")
             for ref_uri in (reference_image_uris or [])[:_MAX_IMAGE_REFERENCE_IMAGES]:
                 _assert_local_source(ref_uri, data_dir, "reference image")
             # The inputs the render decodes and reads locally, checked the same
@@ -5677,6 +6107,89 @@ async def generate_image(
                 await _read_thought_signature_async(
                     _thought_signature_path(thought_signature_url), data_dir
                 )
+            # A mask is checked against its image before anything is sent,
+            # and the director's pre-flight is this dry run, so the quote
+            # runs the same check wherever both are already here.
+            quoted_size = effective_size
+            if mask_uri is not None:
+                from .image import (
+                    MASKED_EDIT_SIZE_ADVICE,
+                    check_inline_bytes,
+                    check_mask,
+                    check_mask_alone,
+                    check_mask_base,
+                    masked_edit_inputs_label,
+                    masked_edit_size,
+                )
+
+                base = await _local_input_or_none(
+                    app_ctx, image_uri, image_base64, "image_uri"
+                )
+                mask = await _local_input_or_none(app_ctx, mask_uri, None, "mask_uri")
+                # The references go in the same request, so the ones that
+                # are already here count towards the limit too.
+                local_refs: list[bytes] = []
+                for ref_uri in (reference_image_uris or [])[
+                    :_MAX_IMAGE_REFERENCE_IMAGES
+                ]:
+                    ref = await _local_input_or_none(
+                        app_ctx, ref_uri, None, "reference image"
+                    )
+                    if ref is not None:
+                        local_refs.append(ref)
+                refs_held = sum(len(ref) for ref in local_refs)
+                with_refs = (
+                    f" and {len(local_refs)} reference image(s)" if local_refs else ""
+                )
+                if base is not None and mask is not None:
+                    await asyncio.to_thread(check_mask, base, mask)
+                    held = len(base) + len(mask)
+                    what = masked_edit_inputs_label(len(local_refs))
+                elif base is not None:
+                    # The other one is remote. The rules that need only this
+                    # one still apply, and the render would refuse on them.
+                    await asyncio.to_thread(check_mask_base, base)
+                    held = len(base)
+                    what = (
+                        f"The image{with_refs} alone"
+                        if local_refs
+                        else "The image's bytes alone"
+                    )
+                elif mask is not None:
+                    await asyncio.to_thread(check_mask_alone, mask)
+                    held = len(mask)
+                    what = (
+                        f"The mask{with_refs} alone"
+                        if local_refs
+                        else "The mask's bytes alone"
+                    )
+                else:
+                    held, what = 0, f"The {len(local_refs)} reference image(s) alone"
+                # One of the inputs already over the limit is over it with the
+                # others added.
+                check_inline_bytes(
+                    held + refs_held,
+                    vertexai=_is_vertex(app_ctx),
+                    what=what,
+                    advice=MASKED_EDIT_SIZE_ADVICE,
+                )
+                # The edit comes back the size of the image it edits and bills
+                # at that size's rate. Without the image here, the most a
+                # masked edit can bill.
+                if base is not None:
+                    quoted_size = await asyncio.to_thread(masked_edit_size, base)
+                    mask_notes.append(
+                        "A masked edit comes back the size of the image it "
+                        f"edits, so it is quoted at {quoted_size}, the rate that "
+                        "size bills at."
+                    )
+                else:
+                    quoted_size = "2K"
+                    mask_notes.append(
+                        "A masked edit comes back the size of the image it "
+                        "edits, which this quote has not read, so it is quoted "
+                        "at 2K, the most a masked edit can bill."
+                    )
 
             payload: dict[str, Any] = {
                 "dry_run": True,
@@ -5684,10 +6197,12 @@ async def generate_image(
                 "requested_model": model,
                 "model": resolved,
                 "prompt": prompt,
-                "image_size": effective_size,
-                "estimated_cost": _image_cost(resolved, effective_size),
+                "image_size": quoted_size,
+                "estimated_cost": _image_cost(resolved, quoted_size),
             }
-            warnings = list(plan_warnings) + _image_ref_warning(future=True)
+            warnings = (
+                list(plan_warnings) + mask_notes + _image_ref_warning(future=True)
+            )
             if warnings:
                 payload["warnings"] = warnings
                 await _emit_warnings(ctx, warnings)
@@ -5705,8 +6220,24 @@ async def generate_image(
             # text-to-image generation.
             if image_bytes is None:
                 raise ValueError(_fetch_failure("image_uri", image_uri, data_dir))
+            _not_empty(image_bytes, "image_uri", image_uri)
         elif image_base64:
-            image_bytes = _decode_base64_capped(image_base64)
+            image_bytes = _not_empty(
+                _decode_base64_capped(image_base64), "image_base64", None
+            )
+
+        mask_bytes = None
+        if mask_uri is not None:
+            mask_bytes = await fetch(
+                mask_uri,
+                allowed_dir=data_dir,
+                allowed_gcs_buckets=app_ctx.allowed_gcs_buckets,
+            )
+            # A mask that cannot be fetched must not become an unmasked edit,
+            # which repaints the whole image.
+            if mask_bytes is None:
+                raise ValueError(_fetch_failure("mask_uri", mask_uri, data_dir))
+            _not_empty(mask_bytes, "mask_uri", mask_uri)
 
         # Fetch reference images
         reference_images: list[bytes] = []
@@ -5723,7 +6254,9 @@ async def generate_image(
                     raise ValueError(
                         _fetch_failure("reference image", ref_uri, data_dir)
                     )
-                reference_images.append(ref_bytes)
+                reference_images.append(
+                    _not_empty(ref_bytes, "reference image", ref_uri)
+                )
 
         # Read thought signature from file if URL provided. A malformed value
         # must not be silently ignored — that would quietly turn a multi-turn
@@ -5746,6 +6279,9 @@ async def generate_image(
             aspect_ratio=aspect_ratio,
             person_generation=person_generation,
             thought_signature=thought_signature,
+            background=background,
+            thinking_level=thinking_level,
+            mask_bytes=mask_bytes,
         )
         # The impl returns a dict without image_url/image_preview when the
         # model responds with text only (e.g. a safety refusal or a clarifying
@@ -5782,10 +6318,32 @@ async def generate_image(
         if "thought_signature_url" in result:
             response_data["thought_signature_url"] = result["thought_signature_url"]
 
+        # Every image the model returned was saved and billed. One is the
+        # ordinary case and image_url says it all; more are listed in order.
+        rendered = result.get("images") or [
+            {k: result[k] for k in ("image_url", "image_preview") if k in result}
+        ]
+        if len(rendered) > 1:
+            response_data["images"] = _image_entries(rendered)
+        else:
+            # What upscale_image and decompose_image report for each image,
+            # so a transparent render can be told from an opaque one.
+            for key in ("mime_type", "width", "height", "has_alpha"):
+                if key in rendered[0]:
+                    response_data[key] = rendered[0][key]
+
         # What this call actually cost, from the token counts the API metered.
-        # Falls back to unit pricing when the response carried no usage.
+        # Falls back to unit pricing when the response carried no usage, at
+        # the size a masked edit came back at when it was one.
         usage = result.get("usage")
-        cost = _image_cost(result["model"], image_size, usage=usage)
+        cost_size = image_size
+        if mask_bytes is not None and image_bytes is not None:
+            from .image import masked_edit_size
+
+            cost_size = await asyncio.to_thread(masked_edit_size, image_bytes)
+        cost = _image_cost(
+            result["model"], cost_size, usage=usage, n=max(1, len(rendered))
+        )
         if cost:
             response_data["cost"] = cost
         if usage:
@@ -5796,8 +6354,10 @@ async def generate_image(
         # discloses the dropped references the quote already flagged. These go
         # out on the MCP logging channel as well as in the payload, so a client
         # that only reads the image sees them too.
-        impl_warnings = (result.get("warnings") or []) + _image_ref_warning(
-            future=False
+        impl_warnings = (
+            (result.get("warnings") or [])
+            + mask_notes
+            + _image_ref_warning(future=False)
         )
         if impl_warnings:
             response_data["warnings"] = impl_warnings
@@ -5822,19 +6382,42 @@ async def generate_image(
             "source_image_uri": image_uri,
             "thought_signature_url": result.get("thought_signature_url"),
         }
+        for key, value in (
+            ("background", background),
+            ("thinking_level", thinking_level),
+            ("mask_uri", mask_uri),
+        ):
+            if value is not None:
+                manifest[key] = value
         if impl_warnings:
             manifest["warnings"] = impl_warnings
         if cost:
             manifest["cost"] = cost
-        sidecar_url = _write_sidecar(result["image_url"], manifest)
+        if "images" in response_data:
+            # Every image was saved and billed, so each gets its own sidecar,
+            # as upscale_image and decompose_image write one per image. The
+            # cost is the whole call's: the API meters the request.
+            entries = response_data["images"]
+            for entry in entries:
+                own = {
+                    **manifest,
+                    "image_url": entry["image_url"],
+                    "image_index": entry["index"],
+                    "images_in_call": len(entries),
+                    "image_urls": [other["image_url"] for other in entries],
+                }
+                if (url := _write_sidecar(entry["image_url"], own)) is not None:
+                    entry["sidecar_url"] = url
+            # image_url is the last image, so its sidecar is the last one.
+            sidecar_url = entries[-1].get("sidecar_url")
+        else:
+            sidecar_url = _write_sidecar(result["image_url"], manifest)
         if sidecar_url:
             response_data["sidecar_url"] = sidecar_url
 
         # Return image preview and structured JSON response
-        preview_b64 = result["image_preview"].split(",")[1]
-        preview_bytes = base64.b64decode(preview_b64)
         return [
-            Image(data=preview_bytes, format="jpeg"),
+            *_preview_blocks(rendered),
             TextContent(type="text", text=_respond(app_ctx, response_data)),
         ]
     except Exception as e:
@@ -5846,6 +6429,661 @@ async def generate_image(
         if (wait := retry_after_seconds(e)) is not None:
             body["retry_after_seconds"] = wait
         return [TextContent(type="text", text=json.dumps(body))]
+
+
+@mcp.tool()
+async def upscale_image(
+    ctx: Context[ServerSession, AppContext],
+    image_uris: list[str],
+    image_size: UpscaleSize = "2K",
+    dry_run: bool = False,
+):
+    """Upscale existing images to 2K, 4K or 8K on gemini-nano-banana-3.
+
+    The picture is kept: same composition, same aspect ratio, more detail.
+    There is no prompt; the service takes the images alone and refuses text
+    or an aspect ratio beside them. The images are sent byte for byte, not
+    downscaled first as generate_image's inputs are.
+
+    Rules the service enforces, checked here before anything is sent:
+      - 1 to 14 images per call; one upscaled image comes back for each, in
+        the same order.
+      - Each side 16 to 16,384 px, at most 8192x8192 px in all, and an aspect
+        ratio between 1:8 and 8:1.
+      - 8K needs a 2K-tier input: more than about 2.1 megapixels (over about
+        1450x1450), or a long side of at least 4,096 px. To take a smaller
+        image to 8K, upscale it to 2K first and then upscale that result.
+      - PNG, JPEG or WEBP. The images are sent as they are, so another
+        format is refused rather than converted.
+      - At most 20 MB of images in one call on the Gemini API, its documented
+        limit for inline images. On Vertex AI this server stops at 100 MB.
+        Split a larger job into several calls.
+
+    Billing follows the size each image actually comes back at, capped at the
+    size asked for: a 512x512 image upscaled with image_size="4K" comes back
+    2048x2048 and bills at the 2K rate. Each image sent also bills 1,120
+    input tokens. A dry run quotes the size asked for plus those input
+    tokens, which is the most the call can cost per image.
+
+    Every result comes back in one response, which holds 65,536 output
+    tokens, so at most 5 images fit in one 8K call; more is refused before
+    anything is sent.
+
+    Args:
+        ctx: MCP context with application state.
+        image_uris: The images to upscale (gs://, http(s)://, or file://
+            inside DATA_FOLDER), 1 to 14.
+        image_size: "2K" (default), "4K" or "8K". A 4K or 8K upscale can take
+            minutes, and an 8K result is about 67 megapixels: larger than
+            this server takes back as an input, so make it the last step.
+        dry_run: Quote the call and send nothing.
+
+    Returns:
+        A JPEG preview of each upscaled image, then JSON with images (each
+        with index, source_uri, image_url, mime_type, width, height and
+        sidecar_url), model, image_size, cost (metered from the token counts
+        the API reported), usage and any warnings. An opaque image comes back
+        as JPEG and a transparent one as PNG; the extension follows the bytes.
+
+        A dry run returns JSON alone: dry_run, model, images (the number
+        that would be upscaled, not a list), image_size, estimated_cost and
+        warnings. Inputs that are already here (local files) are checked as
+        the render would check them.
+    """
+    try:
+        app_ctx = ctx.request_context.lifespan_context
+        data_dir = app_ctx.data_folder
+        count = len(image_uris or [])
+        if not 1 <= count <= MAX_UPSCALE_IMAGES:
+            raise ValueError(
+                f"image_uris takes 1 to {MAX_UPSCALE_IMAGES} images, got {count}."
+            )
+        if image_size not in get_args(UpscaleSize):
+            raise ValueError(
+                f"An upscale targets 2K, 4K or 8K, got {image_size!r}. To "
+                "render a new image at a size, call generate_image."
+            )
+
+        from .image import (
+            UPSCALE_SPLIT_ADVICE,
+            check_inline_bytes,
+            check_output_fits,
+            check_upscale_inputs,
+            upscale_input_label,
+        )
+
+        # Every result comes back in one response, on the quote and the render.
+        check_output_fits(count, image_size, f"{count} images", UPSCALE_SPLIT_ADVICE)
+
+        if dry_run:
+            for uri in image_uris:
+                _assert_local_source(uri, data_dir, "image_uris")
+            # The render checks every input before it sends one, so the quote
+            # does too, on the inputs that are already here. A remote input
+            # is checked when the render downloads it.
+            local: list[bytes] = []
+            # Named by their place in image_uris, which is not their place
+            # among the local ones when a remote input comes before them.
+            labels: list[str] = []
+            for position, uri in enumerate(image_uris, start=1):
+                data = await _local_input_or_none(app_ctx, uri, None, "image_uris")
+                if data is not None:
+                    local.append(data)
+                    labels.append(upscale_input_label(position, count))
+                    # On the running total, so a job far over the limit is
+                    # refused at the file that crosses it, the rest unread.
+                    check_inline_bytes(
+                        sum(len(held) for held in local),
+                        vertexai=_is_vertex(app_ctx),
+                        what=(
+                            _upscale_total_label(position, count)
+                            if len(local) == position
+                            # A remote input before this one is not counted.
+                            else f"The first {len(local)} local image(s) to upscale"
+                        ),
+                    )
+            if local:
+                await asyncio.to_thread(
+                    check_upscale_inputs, local, image_size, labels=labels
+                )
+            payload: dict[str, Any] = {
+                "dry_run": True,
+                "message": "Estimate only — nothing was upscaled",
+                "model": NANO_BANANA_3,
+                "images": count,
+                "image_size": image_size,
+                # Each input bills as an input image too, whatever its size.
+                "estimated_cost": _image_cost(
+                    NANO_BANANA_3, image_size, n=count, input_images=count
+                ),
+                "warnings": [
+                    f"Quoted at {image_size} for every image, the most each "
+                    "can bill, plus the input tokens each image sent bills "
+                    "as. An image that comes back smaller than "
+                    f"{image_size} bills at the size it comes back at."
+                ],
+            }
+            return [TextContent(type="text", text=_respond(app_ctx, payload))]
+
+        sources: list[bytes] = []
+        for uri in image_uris:
+            data = await fetch(
+                uri,
+                allowed_dir=data_dir,
+                allowed_gcs_buckets=app_ctx.allowed_gcs_buckets,
+            )
+            if data is None:
+                raise ValueError(_fetch_failure("image_uris", uri, data_dir))
+            sources.append(_not_empty(data, "image_uris", uri))
+            # On the running total: 14 inputs of 50 MB are not all downloaded
+            # to be refused together.
+            check_inline_bytes(
+                sum(len(held) for held in sources),
+                vertexai=_is_vertex(app_ctx),
+                what=_upscale_total_label(len(sources), count),
+            )
+
+        await ctx.info(f"Upscaling {count} image(s) to {image_size}")
+        result = await upscale_images_impl(
+            client=app_ctx.client,
+            images=sources,
+            images_dir=app_ctx.images_dir,
+            image_size=image_size,
+        )
+        rendered = result.get("images") or []
+        if not rendered:
+            return await _image_text_only(ctx, app_ctx, result, image_size)
+
+        entries = _image_entries(rendered)
+        # One comes back per input, in order. When the counts differ the
+        # pairing is unknown, so none is claimed (the impl warns).
+        if len(entries) == count:
+            for entry, uri in zip(entries, image_uris):
+                entry["source_uri"] = uri
+
+        usage = result.get("usage")
+        cost = _image_cost(result["model"], image_size, usage=usage, n=len(entries))
+        warnings = result.get("warnings") or []
+        for entry in entries:
+            manifest: dict[str, Any] = {
+                "kind": "image",
+                "task": "upscale",
+                "model": result["model"],
+                "image_url": entry["image_url"],
+                "image_size": image_size,
+                "source_image_uri": entry.get("source_uri"),
+                # The whole call's cost: the API meters the request, not each
+                # image in it.
+                "images_in_call": len(entries),
+            }
+            if warnings:
+                manifest["warnings"] = warnings
+            if cost:
+                manifest["cost"] = cost
+            sidecar_url = _write_sidecar(entry["image_url"], manifest)
+            if sidecar_url:
+                entry["sidecar_url"] = sidecar_url
+
+        response_data: dict[str, Any] = {
+            "message": f"Upscaled {len(entries)} image(s) to {image_size}",
+            "model": result["model"],
+            "image_size": image_size,
+            "images": entries,
+        }
+        if cost:
+            response_data["cost"] = cost
+        if usage:
+            response_data["usage"] = usage
+        if warnings:
+            response_data["warnings"] = warnings
+            await _emit_warnings(ctx, warnings)
+        await ctx.info("Upscale finished")
+        return [
+            *_preview_blocks(rendered),
+            TextContent(type="text", text=_respond(app_ctx, response_data)),
+        ]
+    except Exception as e:
+        return await _image_tool_error(ctx, "Image upscale", e)
+
+
+@mcp.tool()
+async def decompose_image(
+    ctx: Context[ServerSession, AppContext],
+    image_uri: str | None = None,
+    image_base64: str | None = None,
+    layers: list[str] | None = None,
+    layer_count: int | None = None,
+    image_size: ImageSize | None = None,
+    aspect_ratio: str | None = None,
+    thinking_level: ThinkingLevel | None = None,
+    dry_run: bool = False,
+):
+    """Split an image into 3 to 6 stacked layers on gemini-nano-banana-3.
+
+    Layer 0 is the background with the foreground removed and painted in.
+    Every layer above it is one foreground element alone on a transparent
+    canvas the size of the whole image, at the place and scale it had, so
+    stacking them back to front rebuilds the picture. Use the layers to swap
+    a background, move or restyle one element, or animate parallax.
+
+    Layers are raster images. Text in a layer is pixels, not editable type;
+    for editable text and shapes use generate_svg.
+
+    Every layer bills as an image: four layers at 1K cost four 1K images,
+    plus the model's reasoning. A dry run quotes the layers asked for. The
+    call is slow: MEASURED on 2026-12-08, the same three-layer split took 35
+    seconds once and 167 seconds another time, so allow several minutes.
+
+    Args:
+        ctx: MCP context with application state.
+        image_uri: The image to split (gs://, http(s)://, or file:// inside
+            DATA_FOLDER).
+        image_base64: The image, base64 encoded (prefer image_uri).
+        layers: What each foreground layer holds, back to front, in plain
+            words: ["the torii gate", "the cat and the stone lantern", "the
+            KYOTO title lettering"]. 2 to 5 entries; the background layer is
+            added. Naming the layers separates them far more cleanly than
+            giving a count.
+        layer_count: How many layers in all, background included, 3 to 6,
+            when layers is not given (default 4). The model then chooses what
+            goes in each.
+        image_size: Size of every layer: "1K" (default), "2K", "4K" or "8K".
+            Layers come back at this size, not at the source's. Every layer
+            comes back in one response, which holds 65,536 output tokens, so
+            at most 5 layers fit at 8K; 6 is refused before anything is sent.
+        aspect_ratio: The layers' aspect ratio. Leave unset: the source's own
+            shape is matched to the nearest ratio the model renders, which is
+            what keeps the layers registered. A source that is not close to
+            one of those ratios is reported under warnings.
+        thinking_level: "minimal", "medium" (default) or "high". Use "high"
+            for dense layouts and overlapping elements; it is slower.
+        dry_run: Quote the call and send nothing.
+
+    Returns:
+        A JPEG preview of each layer in order (transparency shown as a grey
+        checkerboard), then a preview of the layers stacked back together,
+        then JSON with layers (each with index, role "background" or
+        "foreground", description when layers named it, image_url, mime_type,
+        width, height and sidecar_url), composite_url (the restacked image,
+        to compare with the source; left out, with a warning, when the layers
+        are too large to stack, as 8K layers are), prompt (the instruction
+        that was sent), model, image_size, cost, usage and any warnings. The
+        background comes back as JPEG and the foreground layers as PNG. The
+        model does not always return the number of layers asked for; a
+        different count is reported under warnings.
+
+        A dry run returns JSON alone: dry_run, model, layers (the number that
+        would be asked for, not a list), image_size, prompt, estimated_cost
+        and any warnings. A source that is already here (a local file or
+        base64) is checked as the render would check it.
+    """
+    try:
+        from .image import (
+            check_input_image,
+            check_output_fits,
+            composite_layers,
+            layer_prompt,
+            resolve_image_options,
+            resolve_layer_count,
+        )
+
+        app_ctx = ctx.request_context.lifespan_context
+        data_dir = app_ctx.data_folder
+        if not image_uri and not image_base64:
+            raise ValueError("Give the image to split as image_uri or image_base64.")
+        expected = resolve_layer_count(layers, layer_count)
+        # What the model draws when image_size is unset, reported as such.
+        layer_size = image_size or "1K"
+        # Every layer comes back in one response.
+        check_output_fits(
+            expected,
+            layer_size,
+            f"{expected} layers",
+            "ask for fewer layers, or a smaller image_size.",
+        )
+        prompt = layer_prompt(layers, expected)
+        # Checked here so a dry run refuses what the render would.
+        resolve_image_options(NANO_BANANA_3, thinking_level=thinking_level)
+
+        if dry_run:
+            _assert_local_source(image_uri, data_dir, "image_uri")
+            # The render reads the source's size before it sends anything, to
+            # refuse one it cannot take and to match the layers' shape to
+            # it. The quote does the same with a source that is already
+            # here; a remote one is read when the render downloads it.
+            quote_warnings: list[str] = []
+            source = await _local_input_or_none(
+                app_ctx, image_uri, image_base64, "image_uri"
+            )
+            if source is not None:
+                width, height = await asyncio.to_thread(check_input_image, source)
+                if aspect_ratio is None:
+                    _, quote_warnings = _layer_shape(width, height)
+            payload: dict[str, Any] = {
+                "dry_run": True,
+                "message": "Estimate only — nothing was generated",
+                "model": NANO_BANANA_3,
+                "layers": expected,
+                "image_size": layer_size,
+                "prompt": prompt,
+                "estimated_cost": _image_cost(NANO_BANANA_3, image_size, n=expected),
+            }
+            if quote_warnings:
+                payload["warnings"] = quote_warnings
+            return [TextContent(type="text", text=_respond(app_ctx, payload))]
+
+        image_bytes = await _fetch_image_input(
+            app_ctx, image_uri, image_base64, "image_uri"
+        )
+        warnings: list[str] = []
+        if aspect_ratio is None:
+            # As displayed: the source is turned upright before it is sent,
+            # so a portrait tagged to turn is matched to a portrait shape.
+            width, height = await asyncio.to_thread(check_input_image, image_bytes)
+            aspect_ratio, warnings = _layer_shape(width, height)
+
+        await ctx.info(f"Splitting the image into {expected} layers")
+        result = await generate_image_impl(
+            client=app_ctx.client,
+            prompt=prompt,
+            images_dir=app_ctx.images_dir,
+            model=NANO_BANANA_3,
+            image_bytes=image_bytes,
+            image_size=image_size,
+            aspect_ratio=aspect_ratio,
+            thinking_level=thinking_level,
+        )
+        rendered = result.get("images") or []
+        if not rendered:
+            return await _image_text_only(ctx, app_ctx, result, image_size)
+
+        entries = _image_entries(rendered)
+        for entry in entries:
+            position = entry["index"]
+            entry["role"] = "background" if position == 0 else "foreground"
+            if layers and 0 < position <= len(layers):
+                entry["description"] = layers[position - 1]
+        warnings = (result.get("warnings") or []) + warnings
+        if len(entries) != expected:
+            warnings.append(
+                f"{expected} layers were asked for and {len(entries)} came "
+                "back. Check each layer against its description before "
+                "relying on the order."
+            )
+
+        composite: dict[str, Any] | None = None
+        if len(entries) > 1:
+            first = Path(entries[0]["image_url"][7:])
+            composite = await asyncio.to_thread(
+                composite_layers,
+                [entry["image_url"] for entry in entries],
+                app_ctx.images_dir,
+                first.stem.rsplit("_", 1)[0],
+            )
+            if composite is None:
+                warnings.append(
+                    "The layers were not stacked back into a composite: they "
+                    "are too large to hold at once, or one could not be read."
+                )
+
+        usage = result.get("usage")
+        cost = _image_cost(result["model"], image_size, usage=usage, n=len(entries))
+        for entry in entries:
+            manifest: dict[str, Any] = {
+                "kind": "image",
+                "task": "layer_decomposition",
+                "model": result["model"],
+                "image_url": entry["image_url"],
+                "layer": entry["index"],
+                "role": entry["role"],
+                "description": entry.get("description"),
+                "layer_urls": [other["image_url"] for other in entries],
+                "prompt": prompt,
+                "image_size": result.get("image_size") or layer_size,
+                "aspect_ratio": aspect_ratio,
+                "thinking_level": thinking_level,
+                "source_image_uri": image_uri,
+                # The whole call's cost: the API meters the request, not each
+                # layer in it.
+                "images_in_call": len(entries),
+            }
+            if warnings:
+                manifest["warnings"] = warnings
+            if cost:
+                manifest["cost"] = cost
+            sidecar_url = _write_sidecar(entry["image_url"], manifest)
+            if sidecar_url:
+                entry["sidecar_url"] = sidecar_url
+
+        response_data: dict[str, Any] = {
+            "message": f"Split the image into {len(entries)} layers",
+            "model": result["model"],
+            "image_size": result.get("image_size") or layer_size,
+            "aspect_ratio": aspect_ratio,
+            "layers": entries,
+            "prompt": prompt,
+        }
+        if composite is not None:
+            response_data["composite_url"] = composite["image_url"]
+        if cost:
+            response_data["cost"] = cost
+        if usage:
+            response_data["usage"] = usage
+        if warnings:
+            response_data["warnings"] = warnings
+            await _emit_warnings(ctx, warnings)
+        await ctx.info("Layer decomposition finished")
+        return [
+            *_preview_blocks(rendered),
+            *_preview_blocks([composite] if composite else []),
+            TextContent(type="text", text=_respond(app_ctx, response_data)),
+        ]
+    except Exception as e:
+        return await _image_tool_error(ctx, "Layer decomposition", e)
+
+
+@mcp.tool()
+async def generate_svg(
+    ctx: Context[ServerSession, AppContext],
+    prompt: str,
+    image_uri: str | None = None,
+    image_base64: str | None = None,
+    aspect_ratio: str | None = None,
+    image_size: ImageSize | None = None,
+    thinking_level: ThinkingLevel | None = None,
+    dry_run: bool = False,
+):
+    """Draw an editable, layered SVG on gemini-nano-banana-3.
+
+    The SVG is one file: wording as live <text> elements a designer can
+    retype, and artwork in named <g> groups that can be moved, hidden or
+    replaced in any vector editor. A flattened PNG preview of it comes back
+    too. Give an image as well to have it redrawn as vector artwork.
+
+    For a raster picture use generate_image. For raster layers of an existing
+    picture use decompose_image.
+
+    Two things to know before opening the file:
+      - Its text is usually set in a web font the SVG loads from
+        fonts.googleapis.com. Offline, or in an editor that does not fetch,
+        the text falls back to another font. The response says which hosts
+        the file loads from.
+      - The artwork in a group is often an embedded raster image, not
+        vector paths, which makes the file large. MEASURED, each drawn
+        from a prompt with its wording as live text: an icon 1.2 MB and a
+        poster 2.9 MB on 2026-12-08, and a logo with two raster layers and
+        no paths at all 12.6 MB on 2026-12-09. An icon redrawn from an
+        image came back as 9 KB of paths.
+
+    The PNG preview is free. What bills is each raster layer the model draws
+    into the SVG, as an image at the size asked for up to 2K, and the markup
+    and the model's reasoning, as text; a pure-vector SVG has no raster
+    layer. MEASURED on 2026-12-08: a poster with one raster layer billed
+    $0.13 and a flat icon redrawn from an image as paths $0.07. None of that
+    is known before the call, so a dry run quotes only the image sent to be
+    redrawn, says so, and gives the price of one raster layer.
+
+    Args:
+        ctx: MCP context with application state.
+        prompt: What to draw, including any wording that must appear. Put
+            exact text in quotes.
+        image_uri: Optional image to redraw as vector artwork (gs://,
+            http(s)://, or file:// inside DATA_FOLDER).
+        image_base64: That image, base64 encoded (prefer image_uri).
+        aspect_ratio: Shape of the artwork, e.g. "1:1", "3:4", "16:9".
+        image_size: Size of the SVG's canvas: "1K", "2K" (the default when
+            unset) or, for a larger PNG preview only, "4K" or "8K". Raster
+            layers inside the SVG are drawn at 2K at most.
+        thinking_level: "minimal", "medium" (default) or "high". "minimal"
+            is markedly faster and cheaper and suits simple icons.
+        dry_run: Quote the call and send nothing.
+
+    Returns:
+        A JPEG preview of the artwork, then JSON with svg_url (the editable
+        file), image_url (the flattened PNG preview), model, image_size,
+        cost, usage, sidecar_url and any warnings. When the model answers
+        without an SVG the JSON says so and returns whatever it did send.
+    """
+    try:
+        from .image import (
+            SVG_DEFAULT_SIZE,
+            check_input_image,
+            resolve_image_options,
+            svg_layer_size,
+        )
+
+        app_ctx = ctx.request_context.lifespan_context
+        data_dir = app_ctx.data_folder
+        if not prompt or not prompt.strip():
+            raise ValueError("prompt must be a non-empty description of the artwork.")
+        # The size the service draws at when none is asked for, and the size
+        # the raster layers bill at.
+        drawn_size = image_size or SVG_DEFAULT_SIZE
+        layer_size = svg_layer_size(image_size)
+        # Checked here so a dry run refuses what the render would.
+        resolve_image_options(NANO_BANANA_3, thinking_level=thinking_level)
+
+        if dry_run:
+            _assert_local_source(image_uri, data_dir, "image_uri")
+            # An image to redraw that is already here is refused by the quote
+            # where the render would refuse it; a remote one is read when
+            # the render downloads it.
+            source = await _local_input_or_none(
+                app_ctx, image_uri or None, image_base64, "image_uri"
+            )
+            if source is not None:
+                await asyncio.to_thread(check_input_image, source)
+            from .pricing import estimate_svg_cost
+
+            estimate = _cost_payload(
+                estimate_svg_cost(
+                    NANO_BANANA_3,
+                    image_size,
+                    source_images=1 if (image_uri or image_base64) else 0,
+                )
+            )
+            payload: dict[str, Any] = {
+                "dry_run": True,
+                "message": "Estimate only — nothing was generated",
+                "model": NANO_BANANA_3,
+                "prompt": prompt,
+                "image_size": drawn_size,
+                "estimated_cost": estimate,
+                "warnings": [_svg_quote_note(estimate, layer_size)],
+            }
+            return [TextContent(type="text", text=_respond(app_ctx, payload))]
+
+        image_bytes = None
+        if image_uri or image_base64:
+            image_bytes = await _fetch_image_input(
+                app_ctx, image_uri, image_base64, "image_uri"
+            )
+
+        await ctx.info("Drawing a layered SVG")
+        result = await generate_image_impl(
+            client=app_ctx.client,
+            prompt=prompt,
+            images_dir=app_ctx.images_dir,
+            model=NANO_BANANA_3,
+            image_bytes=image_bytes,
+            image_size=image_size,
+            aspect_ratio=aspect_ratio,
+            thinking_level=thinking_level,
+            svg_layering=True,
+        )
+        rendered = result.get("images") or []
+        svg_url = result.get("svg_url")
+        if not rendered and not svg_url:
+            return await _image_text_only(ctx, app_ctx, result, layer_size)
+
+        warnings = list(result.get("warnings") or [])
+        response_data: dict[str, Any] = {
+            "message": "Layered SVG generated successfully",
+            "prompt": prompt,
+            "model": result["model"],
+            "image_size": result.get("image_size") or drawn_size,
+        }
+        if svg_url:
+            response_data["svg_url"] = svg_url
+        else:
+            response_data["message"] = "The model returned no SVG"
+            warnings.append(
+                "The model returned a picture and no SVG document. The call "
+                "was billed; ask again, or simplify the prompt."
+            )
+        if rendered:
+            response_data["image_url"] = rendered[-1]["image_url"]
+        if result.get("generated_text"):
+            response_data["generated_text"] = result["generated_text"]
+
+        # The preview is free, so it is not counted as an image. What bills as
+        # images is the raster layers, which the response's own split says;
+        # when it carries none, the layers the SVG embeds are the most there
+        # can be.
+        usage = result.get("usage")
+        cost = _image_cost(
+            result["model"],
+            layer_size,
+            usage=usage,
+            n=int(result.get("svg_raster_layers") or 0),
+        )
+        if cost:
+            response_data["cost"] = cost
+        if usage:
+            response_data["usage"] = usage
+        if warnings:
+            response_data["warnings"] = warnings
+            await _emit_warnings(ctx, warnings)
+
+        manifest: dict[str, Any] = {
+            "kind": "image",
+            "task": "svg_layering",
+            "prompt": prompt,
+            "model": result["model"],
+            "svg_url": svg_url,
+            "image_url": response_data.get("image_url"),
+            "image_size": response_data["image_size"],
+            "aspect_ratio": aspect_ratio,
+            "thinking_level": thinking_level,
+            "source_image_uri": image_uri,
+        }
+        if warnings:
+            manifest["warnings"] = warnings
+        if cost:
+            manifest["cost"] = cost
+        # Beside the SVG when there is one: it is the deliverable, and the
+        # preview shares its name.
+        sidecar_url = _write_sidecar(svg_url or response_data["image_url"], manifest)
+        if sidecar_url:
+            response_data["sidecar_url"] = sidecar_url
+
+        await ctx.info("Layered SVG finished")
+        return [
+            *_preview_blocks(rendered[-1:]),
+            TextContent(type="text", text=_respond(app_ctx, response_data)),
+        ]
+    except Exception as e:
+        return await _image_tool_error(ctx, "SVG generation", e)
 
 
 @mcp.tool()
@@ -5886,6 +7124,11 @@ async def plan_generation(
     4K on a 1K-only model, Veo on the Gemini Developer API, GCS output on the
     Gemini API — and reports them as conflicts with a fix.
 
+    An image brief that asks for a transparent background, 8K, an upscale of
+    an existing image, an image split into layers, or an SVG is planned on
+    gemini-nano-banana-3, the one model with each, and on the tool for it:
+    generate_image, upscale_image, decompose_image or generate_svg.
+
     Args:
         ctx: MCP context with application state
         intent: Plain-language description of what you want to make, e.g.
@@ -5894,7 +7137,7 @@ async def plan_generation(
         budget: "cheap", "balanced", or "best". Overrides anything inferred.
         media_kind: Force "image" or "video" instead of inferring it.
         aspect_ratio: Target aspect ratio, e.g. "16:9", "9:16".
-        image_size: Target output size for images ("1K", "2K", "4K").
+        image_size: Target output size for images ("1K", "2K", "4K", "8K").
         duration_seconds: Target video runtime.
         num_beats: Number of shots, for multi-beat clip planning.
         needs_text_rendering: True when legible text must appear in the image.
@@ -6025,7 +7268,7 @@ async def generate_storyboard(
     shots: list[dict[str, Any]],
     title: str = "Storyboard",
     subtitle: str | None = None,
-    model: ImageModel | RetiredImageModel = "gemini-3.1-flash-image",
+    model: ImageModel | RetiredImageModel = DEFAULT_IMAGE_MODEL,
     aspect_ratio: str = "16:9",
     image_size: ImageSize | None = None,
     theme: Theme = "dark",

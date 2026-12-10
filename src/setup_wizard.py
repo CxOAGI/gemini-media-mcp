@@ -194,9 +194,17 @@ def _validate_client(env: dict[str, str]) -> tuple[bool, str | None]:
         try:
             from google.genai import types as genai_types
 
+            from .credentials import GEMINI_API_VERSION
+
             http_options = genai_types.HttpOptions(timeout=30_000)  # ms
+            # The API version the server itself speaks on the Gemini API, so
+            # a key that validates here authenticates the same way at runtime.
+            gemini_http_options = genai_types.HttpOptions(
+                timeout=30_000, api_version=GEMINI_API_VERSION
+            )
         except Exception:  # pragma: no cover - very old SDK
             http_options = None
+            gemini_http_options = None
         try:
             if env.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() == "true":
                 from .credentials import vertex_client_kwargs
@@ -210,7 +218,7 @@ def _validate_client(env: dict[str, str]) -> tuple[bool, str | None]:
                 client = genai.Client(
                     vertexai=False,
                     api_key=env["GEMINI_API_KEY"],
-                    http_options=http_options,
+                    http_options=gemini_http_options,
                 )
             else:
                 return False, "No credentials in env to validate."

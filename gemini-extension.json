@@ -1,10 +1,10 @@
 {
   "name": "gemini-media",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "mcpServers": {
     "gemini-media": {
       "command": "uvx",
-      "args": ["--python", "3.13", "--from", "gemini-media-mcp==0.1.14", "gemini-media-mcp", "stdio"],
+      "args": ["--python", "3.13", "--from", "gemini-media-mcp==0.1.16", "gemini-media-mcp", "stdio"],
       "timeout": 1800000,
       "env": {
         "GEMINI_API_KEY": "${GEMINI_MEDIA_API_KEY}",

@@ -1262,6 +1262,18 @@ def test_a_throughout_check_is_a_clips_and_visual_on_an_image() -> None:
     assert (video.kind, image.kind) == ("throughout", "visual")
 
 
+def test_the_derive_request_says_a_render_can_return_several_images() -> None:
+    """Told it would look at "one AI-generated image", the derive call kept
+    or skipped a note comparing a take's images depending on its wording."""
+    image, _ = director.build_derive_request("x", "p", "image")
+    video, _ = director.build_derive_request("x", "p", "video")
+    assert "one AI-generated image" not in image
+    assert "the several images, that one AI render returns" in image
+    assert "is checked like any other note, however it is worded" in image
+    assert "one AI-generated video" in video
+    assert "several images" not in video
+
+
 def test_the_derive_request_explains_throughout_only_for_a_clip() -> None:
     video, _ = director.build_derive_request("x", "p", "video")
     image, _ = director.build_derive_request("x", "p", "image")

@@ -329,9 +329,9 @@ def test_vscode_config_has_no_machine_specific_paths_or_credentials(monkeypatch)
 
 
 def test_release_wizard_installs_its_own_release(monkeypatch):
-    monkeypatch.setattr("src.client_config.metadata.version", lambda _: "0.1.15")
+    monkeypatch.setattr("src.client_config.metadata.version", lambda _: "0.1.16")
     config = build_config("cursor", {})
-    assert "gemini-media-mcp==0.1.15" in config["mcpServers"]["gemini-media"]["args"]
+    assert "gemini-media-mcp==0.1.16" in config["mcpServers"]["gemini-media"]["args"]
 
 
 def test_development_pin_matches_distribution_manifests(monkeypatch):

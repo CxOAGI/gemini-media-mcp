@@ -298,17 +298,17 @@ async def test_generate_image_gemini(
 @pytest.mark.parametrize(
     ("legacy_model", "expected_target"),
     [
-        ("imagen-3.0-capability-001", "gemini-3.1-flash-image"),
-        ("imagen-3.0-capability-002", "gemini-3.1-flash-image"),
-        ("imagen-3.0-fast-generate-001", "gemini-3.1-flash-image"),
-        ("imagen-3.0-generate-001", "gemini-3.1-flash-image"),
-        ("imagen-3.0-generate-002", "gemini-3.1-flash-image"),
-        ("imagen-4.0-fast-generate-001", "gemini-3.1-flash-image"),
-        ("imagen-4.0-generate-001", "gemini-3.1-flash-image"),
-        ("imagen-4.0-ultra-generate-001", "gemini-3-pro-image"),
+        ("imagen-3.0-capability-001", "gemini-nano-banana-3"),
+        ("imagen-3.0-capability-002", "gemini-nano-banana-3"),
+        ("imagen-3.0-fast-generate-001", "gemini-nano-banana-3"),
+        ("imagen-3.0-generate-001", "gemini-nano-banana-3"),
+        ("imagen-3.0-generate-002", "gemini-nano-banana-3"),
+        ("imagen-4.0-fast-generate-001", "gemini-nano-banana-3"),
+        ("imagen-4.0-generate-001", "gemini-nano-banana-3"),
+        ("imagen-4.0-ultra-generate-001", "gemini-nano-banana-3"),
         # Preview aliases retired 2026-06-25 — same machinery.
         ("gemini-3-pro-image-preview", "gemini-3-pro-image"),
-        ("gemini-3.1-flash-image-preview", "gemini-3.1-flash-image"),
+        ("gemini-3.1-flash-image-preview", "gemini-nano-banana-3"),
     ],
 )
 @pytest.mark.asyncio
@@ -377,7 +377,7 @@ async def test_legacy_imagen_reroute_is_logged(
     assert len(records) == 1
     message = records[0].getMessage()
     assert "imagen-4.0-generate-001" in message
-    assert "gemini-3.1-flash-image" in message
+    assert "gemini-nano-banana-3" in message
     assert "2026-08-17" in message
 
 
@@ -399,7 +399,7 @@ async def test_gemini_image_reroute_is_not_logged(
             client=client,  # type: ignore[arg-type]
             prompt="a photo",
             images_dir=images_dir,
-            model="gemini-3.1-flash-image",
+            model="gemini-nano-banana-3",
         )
 
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -437,7 +437,11 @@ async def test_flash_lite_drops_unsupported_image_size(
     assert getattr(config.image_config, "image_size", None) is None
     joined = " ".join(result["warnings"])
     assert f"image_size={size}" in joined
-    assert "gemini-3.1-flash-image" in joined
+    # Names the models that do render the size, and not the deprecated one.
+    assert (
+        "Use gemini-nano-banana-3, gemini-nano-banana-2.1 or gemini-3-pro-image "
+        f"for {size} output." in joined
+    )
 
 
 @pytest.mark.asyncio
@@ -465,7 +469,9 @@ async def test_flash_lite_forwards_supported_image_size(tmp_path: Path) -> None:
     assert "warnings" not in result
 
 
-@pytest.mark.parametrize("model", ["gemini-3.1-flash-image", "gemini-3-pro-image"])
+@pytest.mark.parametrize(
+    "model", ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "gemini-3-pro-image"]
+)
 @pytest.mark.asyncio
 @pytest.mark.timeout(2.0)
 async def test_unrestricted_models_still_get_4k(
@@ -543,7 +549,7 @@ async def test_unknown_imagen_id_falls_back_to_flash_image(tmp_path: Path) -> No
         model=cast(Any, "imagen-9.9-generate-999"),
     )
 
-    assert result["model"] == "gemini-3.1-flash-image"
+    assert result["model"] == "gemini-nano-banana-3"
     assert client.models.last_generate_images_kwargs is None
 
 
@@ -1418,6 +1424,8 @@ def test_image_model_is_exactly_the_live_catalog() -> None:
     from src.image import ImageModel
 
     assert set(get_args(ImageModel)) == {
+        "gemini-nano-banana-3",
+        "gemini-nano-banana-2.1",
         "gemini-3.1-flash-image",
         "gemini-3.1-flash-lite-image",
         "gemini-3-pro-image",
@@ -1442,21 +1450,23 @@ def test_shutdown_catalog_matches_googles_deprecation_table() -> None:
 
     from src.image import _MODEL_SHUTDOWNS, ImageModel, RetiredImageModel
 
+    # As Google's table read on 2026-12-08, the day gemini-nano-banana-3
+    # launched and became the replacement it names for the Imagen family.
     assert _MODEL_SHUTDOWNS == {
-        "imagen-3.0-capability-001": ("gemini-3.1-flash-image", "2026-08-17"),
-        "imagen-3.0-capability-002": ("gemini-3.1-flash-image", "2026-08-17"),
-        "imagen-3.0-fast-generate-001": ("gemini-3.1-flash-image", "2026-08-17"),
-        "imagen-3.0-generate-001": ("gemini-3.1-flash-image", "2026-08-17"),
+        "imagen-3.0-capability-001": ("gemini-nano-banana-3", "2026-08-17"),
+        "imagen-3.0-capability-002": ("gemini-nano-banana-3", "2026-08-17"),
+        "imagen-3.0-fast-generate-001": ("gemini-nano-banana-3", "2026-08-17"),
+        "imagen-3.0-generate-001": ("gemini-nano-banana-3", "2026-08-17"),
         # Shut down early, ahead of the rest of the family.
-        "imagen-3.0-generate-002": ("gemini-3.1-flash-image", "2025-11-10"),
-        "imagen-4.0-fast-generate-001": ("gemini-3.1-flash-image", "2026-08-17"),
-        "imagen-4.0-generate-001": ("gemini-3.1-flash-image", "2026-08-17"),
-        # Ultra is the top Imagen tier, so it maps to the top Gemini image
-        # model rather than dropping to flash.
-        "imagen-4.0-ultra-generate-001": ("gemini-3-pro-image", "2026-08-17"),
+        "imagen-3.0-generate-002": ("gemini-nano-banana-3", "2025-11-10"),
+        "imagen-4.0-fast-generate-001": ("gemini-nano-banana-3", "2026-08-17"),
+        "imagen-4.0-generate-001": ("gemini-nano-banana-3", "2026-08-17"),
+        # Ultra went to gemini-3-pro-image while the table permitted either.
+        "imagen-4.0-ultra-generate-001": ("gemini-nano-banana-3", "2026-08-17"),
         "gemini-3-pro-image-preview": ("gemini-3-pro-image", "2026-06-25"),
-        "gemini-3.1-flash-image-preview": ("gemini-3.1-flash-image", "2026-06-25"),
-        "gemini-2.5-flash-image": ("gemini-3.1-flash-image", "2026-10-02"),
+        "gemini-3.1-flash-image-preview": ("gemini-nano-banana-3", "2026-06-25"),
+        # Moved from 2026-10-02, and to the 1K-only Lite model.
+        "gemini-2.5-flash-image": ("gemini-3.1-flash-lite-image", "2027-03-15"),
     }
     assert set(get_args(RetiredImageModel)) == set(_MODEL_SHUTDOWNS)
 
@@ -1464,6 +1474,30 @@ def test_shutdown_catalog_matches_googles_deprecation_table() -> None:
     # failure. This is what catches the next round of deprecations.
     live = set(get_args(ImageModel))
     assert {target for target, _ in _MODEL_SHUTDOWNS.values()} <= live
+
+
+def test_no_reroute_lands_on_a_deprecated_model() -> None:
+    """A superseded ID must not be sent to a model Google has since
+    deprecated: that is the same migration, owed twice."""
+    from typing import get_args
+
+    from src.image import (
+        _DEPRECATED_IMAGE_MODELS,
+        _MODEL_SHUTDOWNS,
+        _SUPERSEDED_DEFAULT_TARGET,
+        DEFAULT_IMAGE_MODEL,
+        ImageModel,
+    )
+
+    targets = {target for target, _ in _MODEL_SHUTDOWNS.values()}
+    assert not targets & set(_DEPRECATED_IMAGE_MODELS)
+    assert DEFAULT_IMAGE_MODEL not in _DEPRECATED_IMAGE_MODELS
+    assert _SUPERSEDED_DEFAULT_TARGET == DEFAULT_IMAGE_MODEL == "gemini-nano-banana-3"
+    # A deprecated model is still live, and so is what replaces it.
+    live = set(get_args(ImageModel))
+    for model, (replacement, _) in _DEPRECATED_IMAGE_MODELS.items():
+        assert model in live and replacement in live
+        assert replacement not in _DEPRECATED_IMAGE_MODELS
 
 
 @pytest.mark.parametrize(
@@ -1504,8 +1538,10 @@ def test_a_future_shutdown_is_never_described_in_the_past_tense() -> None:
 async def test_sunset_model_warning_does_not_claim_it_is_already_gone(
     tmp_path: Path,
 ) -> None:
-    """gemini-2.5-flash-image still works until 2026-10-02, so the warning must
-    say "scheduled for shutdown", not "no longer exists"."""
+    """gemini-2.5-flash-image still works until 2027-03-15, so the warning must
+    say "scheduled for shutdown", not "no longer exists". The server said the
+    opposite from 2026-10-03, the day after the date Google first published
+    and then moved."""
     images_dir = tmp_path / "images"
     images_dir.mkdir()
 
@@ -1520,9 +1556,9 @@ async def test_sunset_model_warning_does_not_claim_it_is_already_gone(
         model="gemini-2.5-flash-image",
     )
 
-    assert result["model"] == "gemini-3.1-flash-image"
+    assert result["model"] == "gemini-3.1-flash-lite-image"
     joined = " ".join(result["warnings"])
-    assert "scheduled for shutdown on 2026-10-02" in joined
+    assert "scheduled for shutdown on 2027-03-15" in joined
     assert "no longer exists" not in joined
 
 
@@ -1774,7 +1810,7 @@ async def test_gemini_image_result_has_no_warnings(tmp_path: Path) -> None:
         client=client,  # type: ignore[arg-type]
         prompt="a cat",
         images_dir=images_dir,
-        model="gemini-3.1-flash-image",
+        model="gemini-nano-banana-3",
     )
     assert "warnings" not in result
 
@@ -1790,7 +1826,7 @@ def test_resolve_image_model_does_not_log(caplog: pytest.LogCaptureFixture) -> N
     with caplog.at_level(logging.WARNING, logger="src.image"):
         model_id, warnings, _ = resolve_image_model("imagen-4.0-generate-001", "4K")
 
-    assert model_id == "gemini-3.1-flash-image"
+    assert model_id == "gemini-nano-banana-3"
     assert warnings, "the substitution must still be reported to the caller"
     assert not caplog.records, "resolving a model must not write to the log"
 

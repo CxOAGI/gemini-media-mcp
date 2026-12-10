@@ -139,7 +139,7 @@ def _client(stub: _Scripted, *, sdk_retries: bool = False) -> Iterator[genai.Cli
     """A real client on the stub, with the SDK's own retries off unless asked.
 
     google-genai's Interactions client retries a 408, 409, 429 or 5xx itself:
-    up to 3 more attempts, 0.5s, 1s and 2s apart. Off, each scripted status
+    up to 4 more attempts, 0.5s, 1s, 2s and 4s apart. Off, each scripted status
     reaches the code under test as it is.
     """
     httpd = HTTPServer(("127.0.0.1", 0), _handler(stub))
@@ -334,13 +334,13 @@ def test_a_create_refused_with_429_is_sent_again(
 def test_the_sdks_own_retries_run_first(tmp_path: Path, waits: list[float]) -> None:
     """google-genai resends a 429 within seconds; the tool's longer wait follows.
 
-    Four refusals use up the SDK's attempts (0.5s, 1s and 2s apart, in real
-    time), and only then does the tool wait its 10s and send it once more.
+    Five refusals use up the SDK's attempts (0.5s, 1s, 2s and 4s apart, in
+    real time), and only then does the tool wait its 10s and send it once more.
     """
-    stub = _Scripted(creates=[429, 429, 429, 429])
+    stub = _Scripted(creates=[429, 429, 429, 429, 429])
     submission = omni.OmniSubmission()
     _render(stub, tmp_path, submission, sdk_retries=True)
-    assert len(stub.posts()) == 5
+    assert len(stub.posts()) == 6
     assert submission.quota_retries == 1
     assert waits[0] == 10.0, waits
 
@@ -445,7 +445,7 @@ def test_a_create_answered_with_a_server_error_goes_out_once(
 ) -> None:
     """A 5xx may follow a render the service already started; a resend bills twice.
 
-    google-genai resends a 503'd create 3 more times by default (4 requests,
+    google-genai resends a 503'd create 4 more times by default (5 requests,
     measured against this stub). The Interactions resource is narrowed to
     resend only a 408 or a 429.
     """
